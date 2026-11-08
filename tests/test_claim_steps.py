@@ -53,8 +53,8 @@ def test_add_gt_noise_only_shakes_xy():
     assert not np.allclose(n.position[:2], s.position[:2])
 
 
-def test_step2_conveyor_vel_error_and_nis():
-    """At 20 cm/s, filter |v̂ − v| ≲ 6.5 mm/s; residual within ~3σ after warm-up."""
+def test_step2_cv_vel_error_and_nis():
+    """At 20 cm/s constant-velocity coast, filter |v̂ − v| ≲ 6.5 mm/s; residual ~3σ."""
     rng = np.random.default_rng(1)
     v = np.array([0.20, 0.0, 0.0])
     T = 60  # 2 s at 30 Hz

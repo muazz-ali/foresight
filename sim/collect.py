@@ -705,7 +705,7 @@ def run_episode(
     ].shape
     assert episode["oracle_state"].shape == (t_len, 14), episode["oracle_state"].shape
     meta["n_frames"] = int(t_len)
-    meta["off_table"] = bool(scene.off_table)  # object left the table footprint (a real miss)
+    meta["off_table"] = bool(scene.off_table)
     meta["abort_reason"] = getattr(scene, "abort_reason", None)
     meta["delta"] = float(delta)
     meta["aim_branch_codes"] = list(AIM_BRANCHES)

@@ -138,11 +138,11 @@ def classify_failure(
     anything was really lifted. ``early-close`` = fingers shut but the object
     never rose (missed / bumped away); ``grasp-slip`` = it rose (or the run
     ended low) but never made it to the box; ``too-late`` = never got to lift.
-    ``off_table`` = left the table footprint (even mid-chase). ``abort_reason``
-    (ee off table / object through box or base) → ``safety-abort``.
+    ``off_table`` = left the table footprint (even mid-chase).
+    ``abort_reason`` (ee off table / object through box or base) → ``safety-abort``.
 
-    Order: success → safety-abort → never-engaged → off-table → too-late →
-    grasp-slip → early-close → timeout.
+    Order: success → safety-abort → never-engaged → off-table →
+    too-late → grasp-slip → early-close → timeout.
     Pass ``z_lift_min=expert.lift_height_m`` when the expert is available.
     ``schema`` maps stage ids to meaning; pass ``expert.stage_schema`` so
     numbering stays correct if stages change.
@@ -152,13 +152,14 @@ def classify_failure(
         return "success"
     if abort_reason:
         return "safety-abort"
+
     # Stuck at the first stage: the hand never got to the object.
     if max_stage <= sch.engaged:
         # Object already gone counts as off-table, not "never tried".
         if off_table or object_z_min < (table_z - off_table_margin):
             return "off-table"
         return "never-engaged"
-    # Fell off while chasing / before lift — name the fall, not "too-late".
+    # Fell off while chasing / before lift — name that, not "too-late".
     if off_table or object_z_min < (table_z - off_table_margin):
         if max_stage < sch.lift:
             return "off-table"
@@ -170,7 +171,7 @@ def classify_failure(
         if object_z_max < float(z_lift_min):
             return "early-close"
         return "grasp-slip"
-    # Only call it off-table if the scene says it left the table, or it truly dropped below it.
+    # Only call it off-table if the scene says so, or it truly dropped below.
     if off_table or object_z_min < (table_z - off_table_margin):
         return "off-table"
     if max_stage < sch.done:

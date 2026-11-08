@@ -1,11 +1,9 @@
 """In-repo Franka Phase-0 scene (Isaac Lab). Import only AFTER AppLauncher.
 
-Owns: Franka Panda + house USD table + one rigid object + static container
-+ static/wrist cameras + DiffIK.
+Owns: Franka Panda + house USD table + one rigid object
++ static container + static/wrist cameras + DiffIK.
 
-Loads a random house USD (paths.scene_dir), moves it so a free long table
-edge sits at the world origin (robot stays at 0,0,0), randomizes lights, and
-aims throws across a catch band. Misses coast off the table.
+Throw mode: house USD, scripted XY coast, miss = leave table footprint.
 
 Grasp (``scene.use_weld_grasp``): default = real PhysX (fingers close, no weld;
 object is scripted until the expert closes, then free). Optional weld override.
@@ -843,6 +841,7 @@ class Phase0Scene:
             cfg["scene"]["container_xy"],
         )
 
+
     def _clear_play_band_of_container(self, cfg: dict) -> None:
         """Shrink the throw/catch band on the container's side to the real box size.
 
@@ -851,6 +850,7 @@ class Phase0Scene:
         tables the box overlapped the catch band and throws aborted as
         ``object-through-container`` before the hand could catch them. Edits
         ``cfg['scene']['object_xy_bounds']`` in place (house meta shares it).
+
         """
         if self._play_layout is None or self._container_size is None:
             return
@@ -1332,6 +1332,7 @@ class Phase0Scene:
         }
         return dict(self._meta)
 
+
     def reset_episode(self, *, seed: int, speed: float) -> dict[str, Any]:
         """Start a fresh episode: arm to home, object at a random spot, box nudged.
 
@@ -1715,10 +1716,12 @@ class Phase0Scene:
         Same math as ``conditioning_vector`` / ``ObjectState.predict``.
 
         Coast stays in ``kinematic_advance`` (world motion), not in this predictor.
-        When the object is welded to the EE or free in PhysX, return now.
+        When welded to the EE or free in PhysX, return now.
         """
         now = self.get_object_state()
-        if not self._obj_kinematic or self._attached or self._phys_free:
+        if self._attached:
+            return now
+        if not self._obj_kinematic or self._phys_free:
             return now
         return now.predict(float(delta))
 
@@ -1987,7 +1990,7 @@ class Phase0Scene:
             return self.abort_reason
 
         ee, _ = self.get_ee_pose()
-        # Hand past the table footprint, or buried under the table top.
+        # Hand past the work footprint, or buried under the work plane.
         if self._table_box is not None:
             margin = float(self._ee_table_margin_m)
             lo = np.asarray(self._table_box[0], dtype=np.float64) - margin

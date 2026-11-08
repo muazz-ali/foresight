@@ -75,14 +75,14 @@ class WindowedCVFilter:
 
     keep the last ~16 points, draw a straight-line fit for place and
     speed. 
-    That matches the claim Step-2 check (conveyor velocity error ≲ 6.5 mm/s).
+    That matches the claim Step-2 check (constant-velocity error ≲ 6.5 mm/s).
     A high-process-noise recursive Kalman is kept available via ``use_kalman``.
     """
 
     dt: float = DEFAULT_DT_S
     window_s: float = WINDOW_S
     meas_std: float = STATIC_POS_STD_M
-    accel_std: float = 0.5  # low: conveyor is nearly constant velocity
+    accel_std: float = 0.5  # low: coast is nearly constant velocity
     use_kalman: bool = False
 
     def __post_init__(self) -> None:
@@ -171,7 +171,7 @@ def filter_noisy_trajectory(
     ee_positions: np.ndarray | None = None,
     window_s: float = WINDOW_S,
 ) -> tuple[list[ObjectState], list[ObjectState]]:
-    """Run noise + windowed filter over a conveyor trajectory (Isaac-free check).
+    """Run noise + windowed filter over a constant-velocity path (Isaac-free check).
 
     ``positions`` / ``velocities`` shape (T, 3). Returns (noisy_states, filtered).
     """
