@@ -84,11 +84,26 @@ scene:
   n_containers: 1
   place_hover_above_container: 0.08
   spawn_xy_pad: 0.03                # inset spawn from play-band edge
-  container_jitter_xy: 0.02
+  # Per-episode bowl XY (policy must see the bowl, not memorize a fixed slot).
+  # X: ± this many metres from the layout seed. Y: never jittered continuously.
+  container_randomize_side: true
+  container_randomize_x_position: 0.20
+  # Left (+Y) vs right (−Y) from the robot; |Y| stays the rim distance.
+ 
+  # Kept for play-band clearance pad only (not used as position noise).
+  container_position_clearance_m: 0.02
   # Throw fan at far +X edge: 0 = 90° straight at robot; 1 = uniform over full 180°.
   throw_randomness: 1.0
   # Tip-on-side for rolling. OFF for physics-grasp expert (see phase0 notes).
   tip_roll_categories: []
+  # Tall meshes that tip on their side (Mode 2) need a large box, not a bowl.
+  long_objects:
+  - beer
+  - bottle
+  long_objects_container:
+  - box
+  # ~24×12 cm box family only (seed picks box00 / box01 / …).
+  long_object_container_min_xy_m: [0.24, 0.12]
   # Bowl seed (m). Layout: X −0.03 m from seed, Y = real +Y table rim.
   container_xy_clip: [[0.3, 0.4], [0.41, 0.45]]  # seed; layout overwrites
   attach_z_offset_max: -0.005       # weld only: object at most this far below EE
@@ -101,11 +116,9 @@ scene:
   - placemat
   exclude_usd_objects:
   - tomato   # tiny meshes slip under physics grasp
-  - beer     # tall / tip-prone; orientation out of scope
-  - bottle
-  - cup
-  - can      # tip/yaw out of scope
   - potato   # tipped wedges wedge in the 0.08 m gripper
+  # beer / bottle: Mode 2 static grasp (see mode2_cfg.yaml).
+  # Phase-0 throw stays on low fruit via object_categories below.
   # Drop wide meshes (Franka open ≈ 0.08 m). Gate on collision XY ≤ 0.07 m.
   max_object_width_m: 0.07
   # Expert aim Z never below table + this (stops tip-through-table dives).

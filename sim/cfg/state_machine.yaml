@@ -34,7 +34,9 @@ state_machine_params:
 
   # --- stage 7: home ---
   home_radius_m: 0.1                # within 0.10 m of start pose: stage can finish
-  move_up_above_container_m: 0.05   # after drop, rise this far above rim, then home
+  # After drop: rise this far above the rim (XY held) before going home.
+  # Mode-2 boxes are ~12 cm tall — 5 cm left the wrist clipping the wall.
+  move_up_above_container_m: 0.15
 
   # --- budgets ---
   episode_max_s: 8.0                # only clock: 8 seconds, then the episode ends

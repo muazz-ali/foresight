@@ -128,6 +128,7 @@ def _load_instructions() -> dict:
 
 # Longer names first so "tangerine" is not read as "orange".
 # Mode-2 cubes first so "red cube" / ``cube_red`` map before fruit stems.
+# beer before can so "beer" is not swallowed by a short "can" match.
 _OBJECT_KEYS = (
     "cube_blue",
     "cube_red",
@@ -140,9 +141,12 @@ _OBJECT_KEYS = (
     "peach",
     "lemon",
     "onion",
+    "beer",
+    "bottle",
     "kiwi",
     "lime",
     "egg",
+    "cup",
     "can",
 )
 _CONTAINER_KEYS = ("basket", "bowl", "box")

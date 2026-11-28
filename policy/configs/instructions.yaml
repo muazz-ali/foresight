@@ -39,6 +39,24 @@ templates:
     - "Grab the can and place it into the {container}."
     - "Take the can and set it in the {container}."
     - "Lift the can and drop it in the {container}."
+  beer:
+    - "Pick the beer bottle and place it in the {container}."
+    - "Grasp the beer and put it in the {container}."
+    - "Grab the beer bottle and place it into the {container}."
+    - "Take the beer and set it in the {container}."
+    - "Lift the beer bottle and drop it in the {container}."
+  bottle:
+    - "Pick the bottle and place it in the {container}."
+    - "Grasp the bottle and put it in the {container}."
+    - "Grab the drink bottle and place it into the {container}."
+    - "Take the bottle and set it in the {container}."
+    - "Lift the bottle and drop it in the {container}."
+  cup:
+    - "Pick the cup and place it in the {container}."
+    - "Grasp the cup and put it in the {container}."
+    - "Grab the cup and place it into the {container}."
+    - "Take the cup and set it in the {container}."
+    - "Lift the cup and drop it in the {container}."
   egg:
     - "Pick the egg and place it in the {container}."
     - "Grasp the egg and put it in the {container}."

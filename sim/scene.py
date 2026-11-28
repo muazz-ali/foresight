@@ -152,9 +152,14 @@ def _filter_holdable_containers(
     min_xy_margin_m: float,
     open_categories: set[str] | None = None,
     finger_clearance_m: float = 0.0,
+    min_container_xy_m: tuple[float, float] | list[float] | None = None,
 ) -> list[Path]:
-    """Drop flat / tiny containers that cannot keep this object after place."""
-    from sim.asset_filters import container_can_hold
+    """Drop flat / tiny containers that cannot keep this object after place.
+
+    ``min_container_xy_m`` (optional): keep only boxes at least this big on the
+    sorted long/short sides — e.g. ``(0.24, 0.12)`` for the 24×12 cm family.
+    """
+    from sim.asset_filters import container_can_hold, container_matches_min_xy
     from sim.state_machine_logs import fmt_size_cm
 
     open_cats = {c.lower() for c in (open_categories or set())}
@@ -164,6 +169,16 @@ def _filter_holdable_containers(
             size = usd_bbox_size(p)
         except RuntimeError as ex:
             logger.warning("Skip container %s (bbox failed): %s", p.name, ex)
+            continue
+        if min_container_xy_m is not None and not container_matches_min_xy(
+            size, min_container_xy_m
+        ):
+            logger.info(
+                "Skip container %s — size %s smaller than min XY %s",
+                p.stem,
+                fmt_size_cm(size),
+                [f"{100.0 * float(x):.1f}" for x in min_container_xy_m],
+            )
             continue
         open_top = p.parent.name.lower() in open_cats
         if container_can_hold(
@@ -325,6 +340,16 @@ class Phase0Scene:
         self._table_box: tuple[np.ndarray, np.ndarray] | None = None  # table XY footprint
         # Weld = optional scripted glue. Default = real PhysX grasp.
         self._weld = bool(sc.get("use_weld_grasp", False))
+        # Bowl episode XY knobs (needed before house layout builds the X clip).
+        # New names in collect.yaml; keep old keys as one-release fallbacks.
+        self._container_x_jitter_m = float(
+            sc.get(
+                "container_randomize_x_position",
+                sc.get("container_x_jitter_m", 0.20),
+            )
+        )
+        self._container_randomize_side = bool(sc.get("container_randomize_side", True))
+        self._play_xy_bounds_base: tuple[tuple[float, float], tuple[float, float]] | None = None
 
         # One seeded rng for house + mesh choice (same asset_seed → same world).
         asset_rng = np.random.default_rng(self._asset_seed)
@@ -363,7 +388,15 @@ class Phase0Scene:
         self._n_containers = int(_require(cfg, "scene", "n_containers"))
         self._place_hover = float(_require(cfg, "scene", "place_hover_above_container"))
         self._spawn_xy_pad = float(_require(cfg, "scene", "spawn_xy_pad"))
-        self._container_jitter_xy = float(_require(cfg, "scene", "container_jitter_xy"))
+        # Play-band clearance pad next to the bowl (not position noise).
+        if "container_position_clearance_m" in sc:
+            self._container_jitter_xy = float(sc["container_position_clearance_m"])
+        elif "container_jitter_xy" in sc:
+            self._container_jitter_xy = float(sc["container_jitter_xy"])
+        else:
+            self._container_jitter_xy = float(
+                _require(cfg, "scene", "container_position_clearance_m")
+            )
         ctr_clip = _require(cfg, "scene", "container_xy_clip")
         self._container_xy_clip = (
             (float(ctr_clip[0][0]), float(ctr_clip[0][1])),
@@ -408,14 +441,18 @@ class Phase0Scene:
         # Per-episode sit height (tipped cans use diameter/2, not upright height/2).
         self._episode_object_half_height = float(self._object_half_height)
         self.abort_reason: str | None = None  # set mid-episode by safety checks
-        # Mode 2: all colored cubes live here; ``self.object`` points at the target.
+        # Mode 2: every static body lives here; ``self.object`` points at the target.
         self._mode2_cubes: dict[str, RigidObject] = {}
         self._mode2_usd: dict[str, Path] = {}
         self._mode2_size: dict[str, np.ndarray] = {}
         self._mode2_centre: dict[str, np.ndarray] = {}
         self._mode2_half_h: dict[str, float] = {}
+        self._mode2_tip_cats: set[str] = set()
         self._mode2_target: str | None = None
+        self._mode2_force_target: str | None = None
+        self._mode2_on_table: set[str] = set()
         self._mode2_poses: dict[str, np.ndarray] = {}
+        self._mode2_quats: dict[str, np.ndarray] = {}
 
         if self._play_layout is None:
             raise RuntimeError("house layout missing after _setup_house_world")
@@ -542,25 +579,65 @@ class Phase0Scene:
                 logger.info(
                     "USD container exclude: %s", sorted(self._usd_exclude_containers)
                 )
+            # Long tipped meshes (beer/bottle) need a big box — bowls are too small.
+            ctr_cats = list(self._container_categories)
+            long_cats = {
+                str(c).lower()
+                for c in (
+                    sc.get("long_objects")
+                    or sc.get("long_object_categories")
+                    or ["beer", "bottle"]
+                )
+            }
+            long_ctr_cats = [
+                str(c)
+                for c in (
+                    sc.get("long_objects_container")
+                    or sc.get("long_object_container_categories")
+                    or sc.get("container_categories_for_long_objects")
+                    or ["box"]
+                )
+            ]
+            need_long_box = False
+            if self._mode == 2:
+                need_long_box = any(str(c).lower() in long_cats for c in self._categories)
+            elif self._active_usd is not None:
+                need_long_box = self._active_usd.parent.name.lower() in long_cats
+            min_long_xy = None
+            if need_long_box and long_ctr_cats:
+                ctr_cats = long_ctr_cats
+                # Default: ~24×12 cm box family (box00–box05 style). Seed picks one.
+                raw_min = sc.get("long_object_container_min_xy_m", [0.24, 0.12])
+                min_long_xy = (float(raw_min[0]), float(raw_min[1]))
+                logger.info(
+                    "Long object in pool %s → container categories %s  min_xy=%s m",
+                    sorted(long_cats),
+                    ctr_cats,
+                    list(min_long_xy),
+                )
             raw_ctrs = list_category_usds(
                 self._object_dir,
-                self._container_categories,
+                ctr_cats,
                 exclude=self._usd_exclude_containers,
             )
             assert self._object_size is not None
+            place_size = self._place_size_for_container_pick()
             ctr_usds = _filter_holdable_containers(
                 raw_ctrs,
-                self._object_size,
+                place_size,
                 min_clearance_m=self._min_container_clearance_m,
                 min_xy_margin_m=self._min_container_xy_margin_m,
                 open_categories=self._open_container_categories,
                 finger_clearance_m=self._container_finger_clearance_m,
+                min_container_xy_m=min_long_xy,
             )
             if not ctr_usds:
                 raise FileNotFoundError(
-                    f"No holdable containers left for object size "
-                    f"{self._object_size.tolist()} from {len(raw_ctrs)} meshes"
+                    f"No holdable containers left for place size "
+                    f"{place_size.tolist()} from {len(raw_ctrs)} meshes "
+                    f"(categories={ctr_cats}, min_xy={min_long_xy})"
                 )
+            # asset_seed → different 24×12 box mesh each worker / seed.
             self._container_usd = pick_usd(
                 ctr_usds,
                 asset_rng,
@@ -576,7 +653,7 @@ class Phase0Scene:
                 in self._open_container_categories
             )
             if not container_can_hold(
-                self._object_size,
+                place_size,
                 self._container_size,
                 min_clearance_m=self._min_container_clearance_m,
                 min_xy_margin_m=self._min_container_xy_margin_m,
@@ -585,8 +662,8 @@ class Phase0Scene:
             ):
                 raise RuntimeError(
                     f"Container {self._container_usd.stem} size "
-                    f"{fmt_size_cm(self._container_size)} cannot hold object "
-                    f"{fmt_size_cm(self._object_size)}"
+                    f"{fmt_size_cm(self._container_size)} cannot hold place size "
+                    f"{fmt_size_cm(place_size)}"
                 )
             self._container_half_height = half_height_from_size(self._container_size)
             cz = self._table_z + self._container_half_height
@@ -746,6 +823,7 @@ class Phase0Scene:
                     # Full arm reach: old min(..., 0.75) clipped far-edge spawns
                     # to mid-table on short coffee tables.
                     max_reach_dist=float(max_reach),
+                    container_x_jitter_m=float(self._container_x_jitter_m),
                     **bowl_kw,
                 )
                 house = cand
@@ -770,6 +848,10 @@ class Phase0Scene:
         self._table_box = (
             np.asarray(house.table_bbox_min_w[:2], dtype=np.float64),
             np.asarray(house.table_bbox_max_w[:2], dtype=np.float64),
+        )
+        self._play_xy_bounds_base = (
+            (float(layout.object_xy_bounds[0][0]), float(layout.object_xy_bounds[0][1])),
+            (float(layout.object_xy_bounds[1][0]), float(layout.object_xy_bounds[1][1])),
         )
 
         # Push layout into cfg so the expert (built after us) sees the same walls.
@@ -842,6 +924,73 @@ class Phase0Scene:
         )
 
 
+    def _restore_play_xy_bounds_base(self) -> None:
+        """Reset play band to the house layout (before this episode's bowl clear)."""
+        if self._play_xy_bounds_base is None:
+            return
+        (x0, x1), (y0, y1) = self._play_xy_bounds_base
+        self.cfg["scene"]["object_xy_bounds"] = [
+            [float(x0), float(x1)],
+            [float(y0), float(y1)],
+        ]
+        self._xy_bounds = ((float(x0), float(x1)), (float(y0), float(y1)))
+
+    def _randomize_episode_container(self, rng: np.random.Generator) -> None:
+        """Move the bowl for this seed: ±X jitter, optional left/right side.
+
+        Y magnitude stays the layout rim distance (no continuous Y noise). Call
+        once per episode before spawning objects so clearance uses the new pose.
+        """
+        from sim.house_layout import sample_episode_container_xy
+
+        if self.container is None or self._play_layout is None:
+            return
+        seed_xy = self._play_layout.container_xy
+        (cx_lo, cx_hi), _ = self._play_layout.container_xy_clip
+        if self._table_box is not None:
+            ty0 = float(self._table_box[0][1])
+            ty1 = float(self._table_box[1][1])
+        else:
+            ty0, ty1 = -1.0, 1.0
+        half_y = (
+            0.5 * float(self._container_size[1])
+            if self._container_size is not None
+            else 0.04
+        )
+        play_y = (
+            self._play_xy_bounds_base[1]
+            if self._play_xy_bounds_base is not None
+            else self._xy_bounds[1]
+        )
+        cx, cy, clip = sample_episode_container_xy(
+            seed_xy=seed_xy,
+            rng=rng,
+            x_jitter_m=float(self._container_x_jitter_m),
+            randomize_side=bool(self._container_randomize_side),
+            clip_x=(float(cx_lo), float(cx_hi)),
+            table_y_min=ty0,
+            table_y_max=ty1,
+            container_half_y=half_y,
+            play_y=play_y,
+        )
+        cz = self._table_z + self._container_half_height
+        self._container_pos = np.array([cx, cy, cz], dtype=np.float64)
+        self._container_xy_clip = clip
+        self.cfg["scene"]["container_xy"] = [float(cx), float(cy)]
+        self.cfg["scene"]["container_xy_clip"] = [
+            [float(clip[0][0]), float(clip[0][1])],
+            [float(clip[1][0]), float(clip[1][1])],
+        ]
+        self._restore_play_xy_bounds_base()
+        self._clear_play_band_of_container(self.cfg)
+        logger.info(
+            "Episode bowl at (%.3f, %.3f) m  side=%s  x_jitter=±%.2f m",
+            cx,
+            cy,
+            "left(+Y)" if cy >= 0.0 else "right(-Y)",
+            float(self._container_x_jitter_m),
+        )
+
     def _clear_play_band_of_container(self, cfg: dict) -> None:
         """Shrink the throw/catch band on the container's side to the real box size.
 
@@ -862,7 +1011,7 @@ class Phase0Scene:
             if self._object_size is not None
             else 0.0
         )
-        # Box half-depth + per-episode nudge + object half-width + 2 cm air gap.
+        # Box half-depth + clearance pad + object half-width + 2 cm air gap.
         margin = 0.5 * float(self._container_size[1]) + self._container_jitter_xy + obj_half + 0.02
         new_y0, new_y1 = (y0, min(y1, cy - margin)) if cy >= 0.0 else (max(y0, cy + margin), y1)
         if new_y1 - new_y0 < 0.12:
@@ -876,6 +1025,10 @@ class Phase0Scene:
                 y0, y1, new_y0, new_y1,
             )
             b[1][0], b[1][1] = float(new_y0), float(new_y1)
+        self._xy_bounds = (
+            (float(b[0][0]), float(b[0][1])),
+            (float(b[1][0]), float(b[1][1])),
+        )
 
     def _spawn_cameras(self) -> None:
         """Add the cameras that mirror the real rig: fixed table cam + one on the hand.
@@ -1001,6 +1154,34 @@ class Phase0Scene:
             return None
         return self._container_pos.copy(), float(self._container_half_height)
 
+    def _place_size_for_container_pick(self) -> np.ndarray:
+        """Worst-case object AABB for container sizing (tipped beer uses length×diam).
+
+        Mode 2 may grasp any pool mesh later, so we take the element-wise max of
+        every category's place footprint. Throw mode uses the active mesh only.
+        """
+        from sim.asset_filters import place_bbox_size_m
+
+        if self._mode == 2 and self._mode2_size:
+            sizes = []
+            for cat, size in self._mode2_size.items():
+                tipped = cat.lower() in self._mode2_tip_cats
+                sizes.append(place_bbox_size_m(size, tipped=tipped))
+            return np.max(np.stack(sizes, axis=0), axis=0)
+        assert self._object_size is not None
+        tip_set = set(self._mode2_tip_cats)
+        if not tip_set:
+            sc = self.cfg.get("scene", {}) if isinstance(self.cfg.get("scene"), dict) else {}
+            tip_raw = sc.get("tip_roll_categories") or []
+            tip_set = {str(c).lower() for c in tip_raw}
+        cat = (
+            self._active_usd.parent.name.lower()
+            if self._active_usd is not None
+            else ""
+        )
+        tipped = bool(cat and cat in tip_set)
+        return place_bbox_size_m(self._object_size, tipped=tipped)
+
     def get_carry_pose(self) -> np.ndarray:
         """Hand spot for carrying: right above the box, a safe gap over its rim.
 
@@ -1019,15 +1200,16 @@ class Phase0Scene:
         )
 
     def get_drop_target(self) -> np.ndarray:
-        """EE pose at the bowl center, release_below_rim under the rim.
+        """EE pose at the bowl/box center for opening the fingers.
 
-        That is where the fingers open. The point stays above the bowl floor.
+        ``release_below_rim_m`` > 0 → open that far under the rim (fruit in a
+        bowl). Negative → open that far *above* the rim (Mode-2 long beer:
+        lowering deep into a tight box jams the hand against the walls).
         """
         if self.container is None:
             raise RuntimeError("Place needs a container; no fallback pose.")
         rim_z = float(self._container_pos[2] + self._container_half_height)
         floor_z = float(self._container_pos[2] - self._container_half_height)
-        # Open at the bowl center, release_below_rim under the rim.
         below = float(_require(self.cfg, "state_machine_params", "release_below_rim_m"))
         drop_z = rim_z - below
         if drop_z < floor_z:
@@ -1042,19 +1224,24 @@ class Phase0Scene:
         )
 
     def _setup_mode2_cubes(self, cfg: dict, asset_rng: np.random.Generator) -> None:
-        """Spawn all Mode-2 colored cubes once; ``self.object`` tracks the target.
+        """Spawn all Mode-2 static objects once; ``self.object`` tracks the target.
 
-        Each category folder under ``object_dir`` must hold one graspable USD
-        (e.g. ``cube_red/red_block.usd``). Call from ``__init__`` when ``mode==2``.
+        Each category folder under ``object_dir`` must hold a graspable USD
+        (e.g. ``beer/beer00.usd``). Call from ``__init__`` when ``mode==2``.
+        Tip-on-side categories come from ``scene.tip_roll_categories``.
         """
         from sim.asset_filters import object_fits_gripper
         from sim.state_machine_logs import fmt_size_cm
         from sim.usd_bbox import usd_visual_collision_boxes
 
+        sc = cfg.get("scene", {}) if isinstance(cfg.get("scene"), dict) else {}
+        tip_raw = sc.get("tip_roll_categories") or []
+        self._mode2_tip_cats = {str(c).lower() for c in tip_raw}
+
         if self._usd_exclude_objects:
             logger.info("USD object exclude: %s", sorted(self._usd_exclude_objects))
         if not self._categories:
-            raise RuntimeError("Mode 2 needs scene.object_categories (cube colors)")
+            raise RuntimeError("Mode 2 needs scene.object_categories")
 
         mass = float(_require(cfg, "scene", "object_mass"))
         friction = float(_require(cfg, "scene", "object_friction"))
@@ -1068,9 +1255,14 @@ class Phase0Scene:
                     f"Mode 2: no graspable USD in {self._object_dir / cat} "
                     f"(width ≤ {1000.0 * self._max_object_width_m:.0f} mm)"
                 )
-            # Prefer ``{color}_block.usd`` when several meshes share the folder.
-            preferred = [p for p in graspable if p.stem.endswith("_block") or cat.split("_")[-1] in p.stem]
-            usd = preferred[0] if preferred else graspable[0]
+            # Prefer ``{color}_block.usd`` for legacy cubes; else seed-pick a mesh.
+            preferred = [
+                p
+                for p in graspable
+                if p.stem.endswith("_block") or cat.split("_")[-1] in p.stem
+            ]
+            pool = preferred if preferred else graspable
+            usd = Path(pool[int(asset_rng.integers(len(pool)))])
             boxes = usd_visual_collision_boxes(usd)
             size = np.asarray(boxes["size"], dtype=np.float64)
             centre = np.asarray(boxes["centre"], dtype=np.float64)
@@ -1080,7 +1272,7 @@ class Phase0Scene:
                     f"wider than gripper max {1000.0 * self._max_object_width_m:.0f} mm"
                 )
             half_h = half_height_from_size(size)
-            prim = f"/World/Cube_{cat}"
+            prim = f"/World/Object_{cat}"
             # Physics grasp on target: non-weld → dynamic body; distractors stay kinematic.
             body = self._make_rigid(
                 prim_path=prim,
@@ -1098,15 +1290,17 @@ class Phase0Scene:
             self._mode2_size[cat] = size
             self._mode2_centre[cat] = centre
             self._mode2_half_h[cat] = float(half_h)
+            tip = cat.lower() in self._mode2_tip_cats
             logger.info(
-                "Mode 2 cube: %s  %s  size %s (%s)",
+                "Mode 2 object: %s  %s  size %s (%s) tip=%s",
                 cat,
                 usd.stem,
                 fmt_size_cm(size),
                 boxes["used"],
+                tip,
             )
 
-        # Seed active pointers from the first cube; reset_episode retargets each ep.
+        # Seed active pointers from the first object; reset_episode retargets each ep.
         first = str(self._categories[0])
         self._mode2_target = first
         self.object = self._mode2_cubes[first]
@@ -1116,30 +1310,34 @@ class Phase0Scene:
         self._object_half_height = float(self._mode2_half_h[first])
         self._episode_object_half_height = float(self._object_half_height)
         self._object_usds = list(self._mode2_usd.values())
-        _ = asset_rng  # same seed still drives house/container picks above
 
-    def _bind_mode2_target(self, color: str) -> None:
-        """Point expert / physics helpers at this cube color for the episode."""
+    def _bind_mode2_target(self, color: str, *, sit_half_height: float | None = None) -> None:
+        """Point expert / physics helpers at this Mode-2 category for the episode."""
         if color not in self._mode2_cubes:
-            raise KeyError(f"Mode 2 unknown cube color {color!r}")
+            raise KeyError(f"Mode 2 unknown object {color!r}")
         self._mode2_target = color
         self.object = self._mode2_cubes[color]
         self._active_usd = self._mode2_usd[color]
         self._object_size = self._mode2_size[color].copy()
         self._object_centre_offset = self._mode2_centre[color].copy()
         self._object_half_height = float(self._mode2_half_h[color])
-        self._episode_object_half_height = float(self._object_half_height)
+        self._episode_object_half_height = float(
+            self._object_half_height if sit_half_height is None else sit_half_height
+        )
 
     def _pin_mode2_distractors(self) -> None:
-        """Keep non-target cubes glued to their episode spawn (static props)."""
+        """Keep non-target on-table objects (and stashed meshes) at episode poses."""
         if self._mode != 2 or not self._mode2_poses or self._mode2_target is None:
             return
         upright = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
         for color, body in self._mode2_cubes.items():
             if color == self._mode2_target:
                 continue
+            if color not in self._mode2_poses:
+                continue
             pos = self._mode2_poses[color]
             off = self._mode2_centre[color]
+            quat = self._mode2_quats.get(color, upright)
             root_pos = np.array(
                 [
                     float(pos[0]) - float(off[0]),
@@ -1150,56 +1348,74 @@ class Phase0Scene:
             )
             pose = torch.zeros((1, 7), device=self.robot.device, dtype=torch.float32)
             pose[0, 0:3] = torch.tensor(root_pos, device=self.robot.device)
-            pose[0, 3:7] = torch.tensor(upright, device=self.robot.device)
+            pose[0, 3:7] = torch.tensor(quat, device=self.robot.device)
             body.write_root_pose_to_sim(pose)
             v = torch.zeros((1, 6), device=self.robot.device, dtype=torch.float32)
             body.write_root_velocity_to_sim(v)
 
     def _reset_mode2_episode(self, *, seed: int) -> dict[str, Any]:
-        """Static multi-cube reset: place all four, pick language target, speed 0."""
+        """Static reset: place 2 random objects, tip listed cats, pick language target."""
+        from sim.house_layout import sit_half_height_m, tip_on_side_static_quat_wxyz
+        from sim.mode2_layout import off_table_stash_xyz
         from sim.mode2_layout import randomize as mode2_randomize
 
         rng = np.random.default_rng(int(seed))
         sc = self.cfg.get("scene", {}) if isinstance(self.cfg.get("scene"), dict) else {}
-        # Representative half-height (cubes are equal); layout uses one Z for all.
-        hh = float(next(iter(self._mode2_half_h.values())))
+        upright = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+        # Bowl first (X jitter + left/right), then place objects around it.
+        self._randomize_episode_container(rng)
+
+        # Per-object tip + sit height (beer/bottle on side; cubes upright).
+        sit_h: dict[str, float] = {}
+        self._mode2_quats = {}
+        for cat in self._categories:
+            tipped = cat.lower() in self._mode2_tip_cats
+            size = self._mode2_size[cat]
+            if tipped:
+                quat = tip_on_side_static_quat_wxyz(rng).astype(np.float64)
+                hh = sit_half_height_m(size, tipped=True)
+            else:
+                quat = upright.copy()
+                hh = sit_half_height_m(size, tipped=False)
+            self._mode2_quats[cat] = quat
+            sit_h[cat] = float(hh)
+
+        force = getattr(self, "_mode2_force_target", None)
+        force = str(force) if force is not None else None
         layout = mode2_randomize(
             seed=int(seed),
             xy_bounds=self._xy_bounds,
             table_z=float(self._table_z),
-            half_height=hh,
+            half_heights=sit_h,
             spawn_pad=float(self._spawn_xy_pad),
             container_xy=None if self.container is None else self._container_pos[:2],
             colors=tuple(self._categories),
+            n_on_table=int(sc.get("mode2_n_on_table", 2)),
+            must_include=force,
             min_separation_m=float(sc.get("mode2_min_separation_m", 0.12)),
             container_clearance_m=float(sc.get("mode2_container_clearance_m", 0.15)),
-            max_tries=int(sc.get("mode2_max_place_tries", 80)),
+            max_tries=int(sc.get("mode2_max_place_tries", 160)),
         )
         target = str(layout["target_color"])
-        poses: dict[str, np.ndarray] = layout["poses"]
+        poses: dict[str, np.ndarray] = {
+            k: v.copy() for k, v in layout["poses"].items()
+        }
+        on_table = [str(c) for c in layout.get("on_table", list(poses.keys()))]
+        self._mode2_on_table = set(on_table)
+
+        # Park unused meshes under the floor (still in the USD stage).
+        for i, cat in enumerate(self._categories):
+            if cat in poses:
+                continue
+            poses[cat] = off_table_stash_xyz(i, table_z=float(self._table_z))
+            self._mode2_quats[cat] = upright.copy()
+
         self._mode2_poses = {k: v.copy() for k, v in poses.items()}
-        self._bind_mode2_target(target)
+        self._bind_mode2_target(target, sit_half_height=sit_h[target])
+        target_quat = self._mode2_quats[target].copy()
+        target_tipped = target.lower() in self._mode2_tip_cats
 
-        # Nudge the box from the house seed (same as Mode 1).
-        if self.container is not None:
-            cx0 = float(
-                self._play_layout.container_xy[0]
-                if self._play_layout is not None
-                else self._container_pos[0]
-            )
-            cy0 = float(
-                self._play_layout.container_xy[1]
-                if self._play_layout is not None
-                else self._container_pos[1]
-            )
-            j = self._container_jitter_xy
-            (cxmin, cxmax), (cymin, cymax) = self._container_xy_clip
-            cx = float(np.clip(cx0 + rng.uniform(-j, j), cxmin, cxmax))
-            cy = float(np.clip(cy0 + rng.uniform(-j, j), cymin, cymax))
-            cz = self._table_z + self._container_half_height
-            self._container_pos = np.array([cx, cy, cz], dtype=np.float64)
-
-        upright = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
         self.robot.reset()
         for body in self._mode2_cubes.values():
             body.reset()
@@ -1217,6 +1433,7 @@ class Phase0Scene:
         for color, body in self._mode2_cubes.items():
             pos = poses[color]
             off = self._mode2_centre[color]
+            quat = self._mode2_quats[color]
             root_pos = np.array(
                 [
                     float(pos[0]) - float(off[0]),
@@ -1228,7 +1445,7 @@ class Phase0Scene:
             self._mode2_poses[color] = pos.copy()
             root = torch.zeros((1, 13), device=self.robot.device, dtype=torch.float32)
             root[0, 0:3] = torch.tensor(root_pos, device=self.robot.device)
-            root[0, 3:7] = torch.tensor(upright, device=self.robot.device)
+            root[0, 3:7] = torch.tensor(quat, device=self.robot.device)
             body.write_root_state_to_sim(root)
             body.write_data_to_sim()
 
@@ -1255,7 +1472,7 @@ class Phase0Scene:
         self._phys_free = False
         self._obj_velocity = np.zeros(3, dtype=np.float64)
         self._coast_pos = None if self._weld else root_tgt.copy()
-        self._coast_quat = None if self._weld else upright.copy()
+        self._coast_quat = None if self._weld else target_quat.copy()
         self.off_table = False
         self.abort_reason = None
 
@@ -1268,7 +1485,7 @@ class Phase0Scene:
         self._obj_vel_obs = np.zeros(3, dtype=np.float64)
         if not self._weld:
             self._coast_pos = root_tgt.copy()
-            self._write_object_pose(root_tgt, upright, np.zeros(3))
+            self._write_object_pose(root_tgt, target_quat, np.zeros(3))
         self._pin_mode2_distractors()
         self._prev_obj_pos = (
             self.object.data.root_pos_w[0].detach().cpu().numpy().astype(np.float64)
@@ -1287,31 +1504,42 @@ class Phase0Scene:
         self.ik.reset()
         self._spawn_redraws, self._last_ride_j7_margin = 0, None
 
+        on_table_set = getattr(self, "_mode2_on_table", set(on_table))
         cube_meta = [
             {
                 "color": c,
+                "category": c,
                 "usd": str(self._mode2_usd[c]),
                 "pos": self._mode2_poses[c].tolist(),
+                "quat_wxyz": self._mode2_quats[c].tolist(),
+                "tipped": c.lower() in self._mode2_tip_cats,
+                "on_table": c in on_table_set,
                 "is_target": c == target,
             }
             for c in self._categories
         ]
+        distractors = [c for c in on_table if c != target]
         self._meta = {
             "mode": 2,
             "usd": str(self._active_usd) if self._active_usd else None,
             "category": target,
             "object_half_height": float(self._episode_object_half_height),
             "object_half_height_upright": float(self._object_half_height),
-            "object_tipped": False,
+            "object_tipped": bool(target_tipped),
             "throw_randomness": 0.0,
             "table_z": float(self._table_z),
             "container_usd": str(self._container_usd) if self._container_usd else None,
             "container_category": (
                 self._container_usd.parent.name if self._container_usd else None
             ),
-            "distractor_usd": None,
-            "distractor_category": None,
-            "distractor_pos": None,
+            "distractor_usd": (
+                str(self._mode2_usd[distractors[0]]) if distractors else None
+            ),
+            "distractor_category": distractors[0] if distractors else None,
+            "distractor_pos": (
+                self._mode2_poses[distractors[0]].tolist() if distractors else None
+            ),
+            "on_table": list(on_table),
             "cubes": cube_meta,
             "target_color": target,
             "container_half_height": float(self._container_half_height),
@@ -1326,7 +1554,7 @@ class Phase0Scene:
             "init_vel": [0.0, 0.0, 0.0],
             "spawn_redraws": 0,
             "ride_j7_margin_rad": None,
-            "init_quat_wxyz": upright.tolist(),
+            "init_quat_wxyz": target_quat.tolist(),
             "grasp_mode": "weld" if self._weld else "physics",
             **self._house_meta,
         }
@@ -1338,7 +1566,7 @@ class Phase0Scene:
 
         ``seed`` makes the layout repeatable. ``speed`` (m/s) is the object's constant
         speed for this episode. Returns a meta dict to save with the log.
-        Mode 2 ignores ``speed`` (always static) and places all cubes.
+        Mode 2 ignores ``speed`` (always static) and places all objects.
         """
         if self._mode == 2:
             return self._reset_mode2_episode(seed=int(seed))
@@ -1349,6 +1577,9 @@ class Phase0Scene:
         pad = self._spawn_xy_pad
         sc = self.cfg.get("scene", {}) if isinstance(self.cfg.get("scene"), dict) else {}
         throw_r = float(sc.get("throw_randomness", 1.0))
+
+        # Bowl first (±X + left/right) so the throw band clears this episode's side.
+        self._randomize_episode_container(rng)
 
         # Throw: always +X → −X (toward robot). randomness only spreads the Y angle.
         from sim.house_layout import (
@@ -1447,26 +1678,6 @@ class Phase0Scene:
                 spawn_redraws, ride_j7_margin, self._spawn_j7_margin, int(seed),
             )
         self._spawn_redraws, self._last_ride_j7_margin = spawn_redraws, ride_j7_margin
-
-        # Small random box shift per episode, clipped to where the arm can reach.
-        # House layout already parked the bowl off the throw band.
-        if self.container is not None:
-            cx0 = float(
-                self._play_layout.container_xy[0]
-                if self._play_layout is not None
-                else self._container_pos[0]
-            )
-            cy0 = float(
-                self._play_layout.container_xy[1]
-                if self._play_layout is not None
-                else self._container_pos[1]
-            )
-            j = self._container_jitter_xy
-            (cxmin, cxmax), (cymin, cymax) = self._container_xy_clip
-            cx = float(np.clip(cx0 + rng.uniform(-j, j), cxmin, cxmax))
-            cy = float(np.clip(cy0 + rng.uniform(-j, j), cymin, cymax))
-            cz = self._table_z + self._container_half_height
-            self._container_pos = np.array([cx, cy, cz], dtype=np.float64)
 
         self.robot.reset()
         self.object.reset()
