@@ -76,6 +76,8 @@ def build_policy(
     n_action_steps: int | None = None,
     frames: dict | None = None,
     dataset_root: str | Path | None = None,
+    shift_steps_max: int = 0,
+    dt: float = 1.0 / 30.0,
 ):
     from lerobot.configs.types import FeatureType
     from lerobot.datasets.utils import dataset_to_policy_features
@@ -96,6 +98,8 @@ def build_policy(
             cond_frame=frames["cond_frame"],
             action_frame=frames["action_frame"],
             chunk_size=int(chunk_size or 25),
+            shift_steps_max=int(shift_steps_max),
+            dt=float(dt),
         )
 
     policy_features = dataset_to_policy_features(features)
@@ -206,6 +210,22 @@ def train(args: argparse.Namespace) -> Path:
     # Peek at episode 0 just to read dataset meta (fps, features).
     meta_ds = LeRobotDataset(repo_id=args.repo_id, root=root, episodes=[0])
     delta_timestamps = resolve_delta_timestamps(probe_cfg, meta_ds.meta)
+    fps = float(meta_ds.meta.fps)
+    claim = bool(getattr(args, "claim_labels", False))
+    probe_aug = AugConfig(
+        delta_min=args.delta_min,
+        delta_max=args.delta_max,
+        label_shift=claim,
+        chunk_size=int(args.chunk_size),
+        dt=1.0 / fps,
+    )
+    extra = probe_aug.extra_action_steps()
+    if extra:
+        # Claim labels start at t + Δ: load Δ_max more future actions, slice per sample.
+        n_load = int(args.chunk_size) + extra
+        delta_timestamps["action"] = [i / fps for i in range(n_load)]
+        logger.info("claim labels: loading %d actions (chunk %d + shift ≤ %d ticks)",
+                    n_load, int(args.chunk_size), extra)
     n_ep = int(meta_ds.meta.total_episodes)
 
     train_eps, val_eps = split_episodes(
@@ -252,6 +272,9 @@ def train(args: argparse.Namespace) -> Path:
         cond_frame=args.cond_frame,
         action_frame=args.action_frame,
         ee_noise_std=args.ee_noise_std,
+        label_shift=claim,
+        chunk_size=int(args.chunk_size),
+        dt=1.0 / fps,
     )
     # Wrapper builds the 12-number state (with fresh noise) on every read.
     ds_train = Subset(
@@ -271,6 +294,9 @@ def train(args: argparse.Namespace) -> Path:
             cond_frame=args.cond_frame,
             action_frame=args.action_frame,
             ee_noise_std=0.0,
+            label_shift=claim,
+            chunk_size=int(args.chunk_size),
+            dt=1.0 / fps,
         )
         ds_val = Subset(
             PolicyDataset(base, aug=aug_val, apply_aug=True),
@@ -286,6 +312,8 @@ def train(args: argparse.Namespace) -> Path:
         n_action_steps=args.n_action_steps,
         frames={"cond_frame": args.cond_frame, "action_frame": args.action_frame},
         dataset_root=root,
+        shift_steps_max=extra,
+        dt=1.0 / fps,
     )
     # Eval reads this next to every checkpoint to rebuild the same inputs.
     frames_meta = {
@@ -295,6 +323,9 @@ def train(args: argparse.Namespace) -> Path:
         "pos_noise_std": args.pos_noise_std,
         "vel_noise_std": args.vel_noise_std,
         "delta": args.delta_min,
+        "delta_min": args.delta_min,
+        "delta_max": args.delta_max,
+        "label_shift": claim,
     }
 
     def _save(path: Path) -> None:
@@ -528,9 +559,15 @@ def main() -> None:
     )
     p.add_argument(
         "--action-frame",
-        choices=["abs", "delta"],
+        choices=["abs", "delta", "forecast"],
         default="abs",
-        help="delta: the model predicts hand XYZ moves from the obs-frame hand",
+        help="delta: moves from the obs-frame hand; forecast: d_k = target − p̂_k",
+    )
+    p.add_argument(
+        "--claim-labels",
+        action="store_true",
+        help="one Δ (whole ticks) per sample for token + labels; label chunk starts "
+        "at t + Δ; p̂z from the logged Z latch. Allows delta_min < delta_max.",
     )
     p.add_argument(
         "--ee-noise-std",
@@ -602,7 +639,7 @@ def main() -> None:
         args.ee_noise_std = aug["ee_noise_std"]
     # Δ is not one of the packed numbers yet. A spread of Δ would blur the
     # position the model sees and it could not know which Δ was used.
-    if abs(float(args.delta_min) - float(args.delta_max)) > 1e-12:
+    if abs(float(args.delta_min) - float(args.delta_max)) > 1e-12 and not args.claim_labels:
         raise SystemExit(
             "delta_min must equal delta_max while Δ is not packed "
             f"(got {args.delta_min} / {args.delta_max})"

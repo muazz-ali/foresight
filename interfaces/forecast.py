@@ -50,6 +50,39 @@ def forecast_horizon(
     return p[None, :] + v[None, :] * leads[:, None]
 
 
+def anchor_at(
+    state: ObjectState,
+    t_run: float,
+    *,
+    p_hat_z: float | None = None,
+) -> np.ndarray:
+    """Object forecast for the moment a slot RUNS, from the newest state.
+
+    Run-time re-anchor: ``target = anchor_at(newest, t_run) + d_k``. Under
+    constant velocity this equals the plan-time ``p̂_k`` when the slot runs at
+    its planned time, and it stays right when the object moved since the plan.
+    """
+    p = np.asarray(state.position, dtype=np.float64).reshape(3).copy()
+    v = np.asarray(state.velocity, dtype=np.float64).reshape(3)
+    lead = max(float(t_run) - float(state.timestamp), 0.0)
+    out = p + v * lead
+    if p_hat_z is not None and np.isfinite(p_hat_z):
+        out[2] = float(p_hat_z)
+    return out
+
+
+def object_velocity_ff(state: ObjectState | None, *, holding: bool) -> np.ndarray:
+    """Velocity feed-forward for the arm while the targets ride the object.
+
+    XY of v̂_obj while the object moves on its own; zero once held (then the
+    object velocity IS the hand velocity) — same rule as the scripted expert.
+    """
+    if state is None or holding or not bool(state.valid):
+        return np.zeros(3, dtype=np.float64)
+    v = np.asarray(state.velocity, dtype=np.float64).reshape(3)
+    return np.array([v[0], v[1], 0.0], dtype=np.float64)
+
+
 def conditioning_at_measured_delta(
     state: ObjectState,
     delta: float,

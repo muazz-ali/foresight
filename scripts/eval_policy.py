@@ -190,6 +190,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Decode action XYZ as relative to object forecast p̂ (claim Step 4/5).",
     )
     # Sanity checks: change one input the model reads, keep everything else.
+    p.add_argument(
+        "--velocity-ff",
+        choices=["on", "off"],
+        default="off",
+        help="Send v̂_obj (XY, zero once held) as arm velocity feed-forward, like the expert.",
+    )
     p.add_argument("--blank-cam", choices=["none", "static", "wrist", "both"], default="none",
                    help="Feed a gray image for this camera (the .mp4 still shows the real view).")
     p.add_argument("--language", type=str, default=None,
@@ -583,6 +589,7 @@ def run_episode_policy(
     close_gate: dict | None = None,
     sanity: dict | None = None,
     ps_close: dict | None = None,
+    velocity_ff: bool = False,
 ) -> tuple[dict, dict]:
     """Closed-loop policy rollout. Logs the same arrays as expert collect.
 
@@ -735,6 +742,11 @@ def run_episode_policy(
             "action buffer: chunk_size %d < latency %d + replan %d steps; the buffer runs dry "
             "between plans, so the policy replans more often (or holds if latency >= chunk)",
             int(policy.config.chunk_size), lat_steps, n_exec)
+    # Run-time anchoring: --forecast-rel on, or a checkpoint trained in the forecast frame.
+    anchor_rel = bool(sanity.get("forecast_rel")) or frames.get("action_frame") == "forecast"
+    meta["anchor_at_run"] = anchor_rel
+    meta["velocity_ff"] = bool(velocity_ff)
+    log["v_ff"] = []
     plan: deque = deque()  # buffer off: actions in play order
     steps_since_plan = n_exec  # buffer on: replan on the first step, then every n_exec steps
     obs_hist: deque = deque(maxlen=lat_steps + 1)  # oldest = obs L seconds ago
@@ -871,24 +883,18 @@ def run_episode_policy(
             from policy.transforms import action_from_model
 
             ee_plan = batch_used["observation.state"][0, 0:3].detach().cpu().numpy()
-            chunk = action_from_model(chunk, ee_plan, frames.get("action_frame", "abs"))
-            if sanity.get("forecast_rel"):
-                # Claim: model XYZ is relative to forecast p̂; convert to world.
-                from interfaces.forecast import forecast_horizon
-                from policy.relabel import actions_from_forecast_rel
-
-                st = oracle_now if filt_state is None else filt_state
-                d_pack = float(sanity.get("_pack_delta") or delta)
-                pz = sanity.get("p_hat_z")
-                forecasts = forecast_horizon(
-                    st, d_pack, dt=dt, n=len(chunk), p_hat_z=pz
-                )
-                chunk = actions_from_forecast_rel(chunk, forecasts)
+            # Forecast frame: keep d_k relative; add the object anchor when the slot RUNS
+            # (newest state), so token, labels and decode share one reference.
+            chunk_frame = "abs" if anchor_rel else frames.get("action_frame", "abs")
+            chunk = action_from_model(chunk, ee_plan, chunk_frame)
+            d_pack = float(sanity.get("_pack_delta") or delta)
             if action_buf is not None:
                 # Action i was meant for obs time + i*dt. Slots already past are dropped
                 # (the one due this tick is kept); the chunk is tagged with its obs time.
                 t_obs = now_k - lat_steps * dt
-                action_buf.push_chunk(chunk, t0=t_obs, dt=dt, now=now_k - 1e-6, obs_t=t_obs)
+                # Anchored slots: slot 0 is the motion meant for t_obs + Δ (label shift).
+                t_slot0 = t_obs + (d_pack if anchor_rel else 0.0)
+                action_buf.push_chunk(chunk, t0=t_slot0, dt=dt, now=now_k - 1e-6, obs_t=t_obs)
             else:
                 plan.extend(chunk)  # play from the first action, however stale
         if action_buf is not None:
@@ -901,8 +907,15 @@ def run_episode_policy(
                 act_np = last_act
         else:
             act_np = plan.popleft()
-        last_act = np.asarray(act_np, dtype=np.float64).reshape(-1)
         now_t = float(oracle_now.timestamp)
+        if anchor_rel and act_np is not last_act:
+            # d_k + where the object is when this slot runs (newest state, latched Z).
+            from interfaces.forecast import anchor_at
+
+            ref_anchor = filt_state if filt_state is not None else oracle_now
+            act_np = np.asarray(act_np, dtype=np.float64).reshape(-1).copy()
+            act_np[0:3] += anchor_at(ref_anchor, now_t, p_hat_z=sanity.get("p_hat_z"))
+        last_act = np.asarray(act_np, dtype=np.float64).reshape(-1)
         pos, quat, grip = action_to_ee(last_act)
 
         # ----- GLUE (grasp latch) -----
@@ -1181,7 +1194,14 @@ def run_episode_policy(
             holding_log = float(attached)
 
         # Send the hand target to the robot and advance the sim one step.
-        scene.set_ee_target(pos, quat, grip)
+        v_ff = None
+        if velocity_ff:
+            from interfaces.forecast import object_velocity_ff
+
+            holding_ff = bool(attached or gripping or placed or float(scene.get_gripper_open()) < 0.5)
+            v_ff = object_velocity_ff(ref_state, holding=holding_ff)
+        log["v_ff"].append(np.zeros(3) if v_ff is None else np.asarray(v_ff))
+        scene.set_ee_target(pos, quat, grip, vel_w=v_ff)
         step_kw = {}
         if reflex_live and substep_ok:
             # Physics-rate reflex: re-aim (and maybe close) before every physics substep.
@@ -1517,6 +1537,7 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
                 force_place=bool(getattr(args, "force_place", False)),
                 reflex_on=getattr(args, "reflex", "off") == "on",
                 action_buffer_on=getattr(args, "action_buffer", "off") == "on",
+                velocity_ff=getattr(args, "velocity_ff", "off") == "on",
                 inject_latency_s=float(getattr(args, "inject_latency_s", 0.0)),
                 close_time=getattr(args, "_close_time", None),
                 cond_shift=getattr(args, "cond_shift_m", None),
