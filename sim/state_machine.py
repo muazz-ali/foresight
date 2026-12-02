@@ -767,31 +767,55 @@ class PickPlaceStateMachine:
         return float(np.linalg.norm(np.asarray(ee[:3], dtype=np.float64) - home)) < self.home_radius_m
 
     def _clear_z(self) -> float:
-        """Height to clear the bowl before moving sideways: rim plus ``move_up_m``.
+        """Height to clear the box walls before moving sideways: rim + ``move_up_m``.
 
         The drop point sits ``release_below_rim_m`` under the rim, so the rim is
-        that gap above the drop height.
+        that gap above the drop height. Mode-2 boxes are ~12 cm tall — a short
+        rise lets the wrist clip the wall on the way home.
         """
         if self._drop_pose is None:
             return float(self.init_pose[2])
         rim = float(self._drop_pose[2]) + float(self.release_below_rim_m)
         return rim + float(self.move_up_m)
 
-    def _home_target(self, ee: np.ndarray) -> np.ndarray:
-        """After the drop: rise above the rim (XY held), then go to the start pose.
+    def _rise_pose(self) -> np.ndarray:
+        """Hand pose after the drop: same XY as the open, Z clear of the walls."""
+        if self._home_anchor is None:
+            raise RuntimeError("_rise_pose needs _home_anchor (set on first home tick)")
+        t = self._home_anchor.copy()
+        t[2] = self._clear_z()
+        return t
 
-        Sideways motion while the fingers are still in the bowl sweeps the object out.
-        Once the hand is within ``arrived_m`` of the rise height, head home.
-        The crossing flag stays on so a small dip does not send the hand back up.
+    def _rise_arrived(self, ee: np.ndarray, rise: np.ndarray) -> bool:
+        """True when the hand is at the clear pose (XY held, nearly at clear Z).
+
+        Use a tight Z band (1 cm) so ``arrived_m`` (3 cm) cannot start the home
+        diagonal while the wrist is still beside the box wall.
+        """
+        e = np.asarray(ee, dtype=np.float64).reshape(3)
+        r = np.asarray(rise, dtype=np.float64).reshape(3)
+        xy_ok = abs(float(e[0] - r[0])) <= self.arrived_m and abs(
+            float(e[1] - r[1])
+        ) <= self.arrived_m
+        z_ok = float(e[2]) >= float(r[2]) - 0.01
+        return bool(xy_ok and z_ok)
+
+    def _home_target(self, ee: np.ndarray) -> np.ndarray:
+        """After the drop: rise clear of the box (XY held), then go home.
+
+        Why: leaving early (Z-only check near the rim) draws a diagonal through
+        the box wall and drags the object out (Mode-2 beer H5). Wait until the
+        hand actually arrives at the rise pose, then head home. The crossing
+        flag stays on so a small dip does not send the hand back up.
         """
         if self._home_anchor is None:
             self._home_anchor = ee.copy()
-        top = self._clear_z()
-        if not self._home_crossing and float(ee[2]) < top - self.arrived_m:
-            t = self._home_anchor.copy()
-            t[2] = top
-            return t
-        self._home_crossing = True
+        rise = self._rise_pose()
+        if not self._home_crossing:
+            if self._rise_arrived(ee, rise):
+                self._home_crossing = True
+            else:
+                return rise
         return self.init_pose[:3].copy()
 
     def _in_container(self, obj: np.ndarray) -> bool:

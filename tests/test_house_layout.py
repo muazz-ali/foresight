@@ -294,6 +294,51 @@ def test_grazing_heading_is_rejected_by_coast_check():
         assert not ok, theta
 
 
+def test_sample_episode_container_xy_jitters_x_only_and_flips_side():
+    """±X each seed; Y magnitude fixed; side may flip left/right."""
+    from sim.house_layout import sample_episode_container_xy
+
+    seed_xy = np.array([0.40, 0.45])
+    xs, ys = [], []
+    for s in range(40):
+        cx, cy, clip = sample_episode_container_xy(
+            seed_xy=seed_xy,
+            rng=np.random.default_rng(s),
+            x_jitter_m=0.20,
+            randomize_side=True,
+            clip_x=(0.20, 0.60),
+            table_y_min=-0.70,
+            table_y_max=0.70,
+            container_half_y=0.04,
+            play_y=(-0.14, 0.14),
+        )
+        xs.append(cx)
+        ys.append(cy)
+        assert 0.20 - 1e-9 <= cx <= 0.60 + 1e-9
+        assert abs(abs(cy) - 0.45) < 1e-9
+        assert clip[0][0] <= cx <= clip[0][1]
+    assert max(xs) - min(xs) > 0.15  # actually uses the ±20 cm range
+    assert any(y > 0 for y in ys) and any(y < 0 for y in ys)
+
+
+def test_sample_episode_container_xy_keeps_side_when_disabled():
+    from sim.house_layout import sample_episode_container_xy
+
+    cx, cy, _ = sample_episode_container_xy(
+        seed_xy=[0.40, 0.45],
+        rng=np.random.default_rng(0),
+        x_jitter_m=0.0,
+        randomize_side=False,
+        clip_x=(0.20, 0.60),
+        table_y_min=-0.70,
+        table_y_max=0.70,
+        container_half_y=0.04,
+        play_y=(-0.14, 0.14),
+    )
+    assert cx == pytest.approx(0.40)
+    assert cy == pytest.approx(0.45)
+
+
 def test_tip_on_side_quat_yaws_with_travel():
     """Tip ±90°; yaw follows velocity so the long axis is across travel."""
     from scipy.spatial.transform import Rotation
@@ -312,6 +357,21 @@ def test_tip_on_side_quat_yaws_with_travel():
     size = np.array([0.06, 0.06, 0.12])
     assert sit_half_height_m(size, tipped=True) == pytest.approx(0.03)
     assert sit_half_height_m(size, tipped=False) == pytest.approx(0.06)
+
+
+def test_tip_on_side_static_quat_long_axis_along_x():
+    """Mode-2 still tip: mesh +Z lands on ±X so fingers (open on Y) pinch diameter."""
+    from scipy.spatial.transform import Rotation
+
+    from sim.house_layout import tip_on_side_static_quat_wxyz
+
+    rng = np.random.default_rng(5)
+    for _ in range(8):
+        q = tip_on_side_static_quat_wxyz(rng)
+        R = Rotation.from_quat([q[1], q[2], q[3], q[0]])
+        long_axis = R.apply([0.0, 0.0, 1.0])
+        assert abs(long_axis[1]) < 1e-6
+        assert abs(abs(long_axis[0]) - 1.0) < 1e-6
 
 
 # --------------------------------------------------------------------------

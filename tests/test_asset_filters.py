@@ -3,12 +3,15 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from sim.asset_filters import (
     container_can_hold,
+    container_matches_min_xy,
     horizontal_width_m,
     merge_exclude_names,
     object_fits_gripper,
+    place_bbox_size_m,
     stem_or_category_banned,
 )
 
@@ -49,6 +52,67 @@ def test_container_needs_finger_room_across_y():
     assert not container_can_hold(potato, narrow_box, finger_clearance_m=0.06)
     assert container_can_hold(lime, narrow_box, finger_clearance_m=0.06)
     assert container_can_hold(potato, wide_box, finger_clearance_m=0.06)
+
+
+def test_container_matches_24x12_family():
+    """Long beer/bottle boxes: keep ~24×12 cm meshes, drop shorter/wider ones."""
+    assert container_matches_min_xy([0.242, 0.122, 0.12], [0.24, 0.12])
+    assert not container_matches_min_xy([0.236, 0.167, 0.101], [0.24, 0.12])
+    assert not container_matches_min_xy([0.193, 0.129, 0.09], [0.24, 0.12])
+
+
+def test_place_bbox_tipped_uses_length_times_diameter():
+    beer = np.array([0.058, 0.058, 0.235])
+    place = place_bbox_size_m(beer, tipped=True)
+    assert place[0] == pytest.approx(0.235)
+    assert place[1] == pytest.approx(0.058)
+    assert place[2] == pytest.approx(0.058)
+    assert np.allclose(place_bbox_size_m(beer, tipped=False), beer)
+
+
+def test_tipped_beer_fits_long_box_not_bowl():
+    """Tipped beer (~23 cm long) needs a long box; a 15 cm bowl is too small."""
+    beer_upright = np.array([0.058, 0.058, 0.235])
+    place = place_bbox_size_m(beer_upright, tipped=True)
+    bowl = np.array([0.15, 0.15, 0.042])
+    long_box = np.array([0.242, 0.122, 0.120])
+    assert not container_can_hold(place, bowl, open_top=True, finger_clearance_m=0.06)
+    # Longest boxes are only ~7 mm longer than a beer — thin XY pad.
+    assert container_can_hold(
+        place,
+        long_box,
+        open_top=False,
+        finger_clearance_m=0.06,
+        min_xy_margin_m=0.005,
+    )
+    assert not container_can_hold(
+        place,
+        long_box,
+        open_top=False,
+        finger_clearance_m=0.06,
+        min_xy_margin_m=0.01,
+    )
+
+
+def test_mode2_worst_place_fits_24x12_open_box():
+    """Mode-2 pool max place (beer length × bottle diam) vs box00.
+
+    Closed-top + 6 cm finger pad rejects every 24×12 mesh; Mode 2 uses open box
+    + 3 cm finger pad (see mode2_cfg.yaml).
+    """
+    sizes = [
+        place_bbox_size_m([0.064, 0.064, 0.225], tipped=True),  # beer
+        place_bbox_size_m([0.072, 0.072, 0.192], tipped=True),  # bottle
+        place_bbox_size_m([0.047, 0.047, 0.047], tipped=False),  # cube
+    ]
+    worst = np.max(np.stack(sizes, axis=0), axis=0)
+    long_box = np.array([0.242, 0.122, 0.120])
+    assert not container_can_hold(
+        worst, long_box, open_top=False, finger_clearance_m=0.06, min_xy_margin_m=0.005
+    )
+    assert container_can_hold(
+        worst, long_box, open_top=True, finger_clearance_m=0.03, min_xy_margin_m=0.005
+    )
 
 
 def test_exclude_prefix_and_category():

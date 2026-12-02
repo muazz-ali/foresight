@@ -27,7 +27,7 @@ def test_phase0_yaml_loads_si_keys():
     assert cfg["state_machine_params"]["max_aim_ahead_s"] == pytest.approx(0.40)
     assert "policy_look_ahead_s" not in cfg["state_machine_params"]
     assert cfg["state_machine_params"]["home_radius_m"] == pytest.approx(0.10)
-    assert cfg["state_machine_params"]["move_up_above_container_m"] == pytest.approx(0.05)
+    assert cfg["state_machine_params"]["move_up_above_container_m"] == pytest.approx(0.15)
     assert cfg["state_machine_params"]["release_below_rim_m"] == pytest.approx(0.01)
     assert cfg["state_machine_params"]["episode_max_s"] == pytest.approx(8.0)
     assert cfg["state_machine_params"]["aim_refine_iters"] == 3
@@ -58,19 +58,38 @@ def test_phase0_yaml_loads_si_keys():
     assert "robot_speed_max_cm_s" not in cfg["state_machine_params"]
 
 
+def test_collect_yaml_container_xy_randomization():
+    """Bowl moves ±X and may flip left/right; Y is not continuously jittered."""
+    cfg = load_yaml(FORESIGHT_ROOT / "sim" / "cfg" / "collect.yaml")
+    assert cfg["scene"]["container_randomize_x_position"] == pytest.approx(0.20)
+    assert cfg["scene"]["container_randomize_side"] is True
+    assert cfg["scene"]["container_position_clearance_m"] == pytest.approx(0.02)
+    assert cfg["scene"]["long_objects"] == ["beer", "bottle"]
+    assert cfg["scene"]["long_objects_container"] == ["box"]
+
+
 def test_mode2_yaml_overrides_shared_defaults():
     cfg = load_yaml(FORESIGHT_ROOT / "sim" / "mode2_cfg.yaml")
     assert cfg["scene"]["mode"] == 2
     assert cfg["scene"]["object_categories"] == [
+        "beer",
+        "bottle",
         "cube_blue",
         "cube_red",
         "cube_green",
         "cube_yellow",
     ]
+    assert cfg["scene"]["tip_roll_categories"] == ["beer", "bottle"]
+    assert "cube_red" not in cfg["scene"]["tip_roll_categories"]
+    assert cfg["scene"]["long_objects"] == ["beer", "bottle"]
+    assert cfg["scene"]["long_objects_container"] == ["box"]
+    assert cfg["scene"]["mode2_n_on_table"] == 2
     assert cfg["scene"]["mode2_min_separation_m"] == pytest.approx(0.12)
     assert cfg["scene"]["mode2_container_clearance_m"] == pytest.approx(0.15)
+    assert cfg["scene"]["z_placed_max_above_container_m"] == pytest.approx(0.12)
     assert cfg["state_machine_params"]["lift_height_m"] == pytest.approx(0.05)
     assert cfg["state_machine_params"]["robot_distance_to_object_m"] == pytest.approx(0.05)
+    assert cfg["state_machine_params"]["release_below_rim_m"] == pytest.approx(-0.02)
     assert cfg["claim_timing"]["delay_enabled"] is True
     assert cfg["claim_height"]["use_object_height_from_depth"] is True
 

@@ -347,13 +347,15 @@ def compute_play_layout(
     min_play_y_half: float = 0.08,
     container_gap: float = 0.03,
     table_edge_pad: float = 0.02,
+    # Episode X jitter (±m). Clip pocket is this wide so each seed can move.
+    container_x_jitter_m: float = 0.20,
 ) -> PlayLayout:
     """Where objects may spawn (play rect) and where the drop container sits.
 
     Robot at origin facing +X. Near X stays in the reachable catch zone; **far
-    X** is the real table +X rim so throws get a long track runway. Bowl sits
-    on the **real +Y table rim** (not inner-half), X = seed − 3 cm toward the
-    robot, clear of the throw path.
+    X** is the real table +X rim so throws get a long track runway. Bowl seed
+    sits on the **real +Y table rim** (episodes may flip to −Y / shift X).
+    Play band is symmetric in Y so left or right bowl both stay clear.
     """
     bmin = np.asarray(table_bbox_min_w, dtype=float)
     bmax = np.asarray(table_bbox_max_w, dtype=float)
@@ -390,6 +392,7 @@ def compute_play_layout(
     # / ee-off-table). Inner-half alone sat at ~0.36 (looked mid-table).
     _ = container_y  # API compat; Y is forced toward the +Y rim, not this seed.
     table_y_far = float(bmax[1]) - float(table_edge_pad)
+    table_y_near = float(bmin[1]) + float(table_edge_pad)
     cy_rim = float(table_y_far - hw)
     # ~72% of max reach keeps Franka place inside the table footprint.
     reach_xy = 0.72 * float(max_reach_dist)
@@ -400,8 +403,8 @@ def compute_play_layout(
         raise ValueError(
             f"table too narrow for +Y bowl pocket: cy={cy:.3f} (need >{hw})"
         )
-    # Play band stays on the robot side of the bowl (below +Y pocket).
-    room = cy - hw - container_gap  # play ymax must be ≤ this
+    # Symmetric play: leave room for a bowl on +Y or −Y (episode may flip).
+    room = float(cy) - hw - container_gap
     py_half = min(play_y_half, max(0.0, room), abs(iy0), abs(iy1))
     if py_half < min_play_y_half:
         raise ValueError(
@@ -409,7 +412,7 @@ def compute_play_layout(
             f"py_half={py_half:.3f} (need ≥{min_play_y_half})"
         )
     py0 = max(-py_half, iy0)
-    py1 = min(py_half, iy1, room)
+    py1 = min(py_half, iy1)
     if not (py0 < py1):
         raise ValueError(
             f"play rect has no Y span: y=({py0:.3f},{py1:.3f})"
@@ -417,9 +420,10 @@ def compute_play_layout(
     object_xy_bounds = ((float(px0), float(px1)), (float(py0), float(py1)))
     container_xy = np.array([cx, cy], dtype=float)
 
-    # Small pocket box around the container, never crossing into the play band.
-    clip_x0 = max(cx - 0.06, ix0)
-    clip_x1 = min(cx + 0.06, ix1)
+    # Episode may shift X by ±container_x_jitter_m; keep Y pocket on the rim.
+    x_jit = max(0.0, float(container_x_jitter_m))
+    clip_x0 = max(cx - x_jit, ix0 + 0.06)
+    clip_x1 = min(cx + x_jit, ix1 - 0.06)
     clip_y0 = max(cy - hw, py1, iy0)  # start at/above play ymax
     clip_y1 = min(cy + hw, table_y_far)
     if not (clip_x0 < clip_x1 and clip_y0 < clip_y1):
@@ -428,6 +432,7 @@ def compute_play_layout(
         (float(clip_x0), float(clip_x1)),
         (float(clip_y0), float(clip_y1)),
     )
+    del table_y_near  # episode side-flip rebuilds Y clip from the table box
 
     return PlayLayout(
         table_z=0.0,
@@ -435,6 +440,57 @@ def compute_play_layout(
         container_xy=container_xy,
         container_xy_clip=container_xy_clip,
     )
+
+
+def sample_episode_container_xy(
+    *,
+    seed_xy,
+    rng: np.random.Generator,
+    x_jitter_m: float = 0.20,
+    randomize_side: bool = True,
+    clip_x: tuple[float, float],
+    table_y_min: float,
+    table_y_max: float,
+    container_half_y: float = 0.04,
+    play_y: tuple[float, float],
+    edge_pad: float = 0.02,
+) -> tuple[float, float, tuple[tuple[float, float], tuple[float, float]]]:
+    """Pick one episode's bowl XY (X jitter only; optional left/right side).
+
+    Y magnitude stays the layout rim distance — we never add continuous Y
+    noise. ``randomize_side`` flips +Y (robot-left) vs −Y (robot-right).
+
+    Returns ``(cx, cy, container_xy_clip)``.
+    """
+    sx = float(np.asarray(seed_xy, dtype=float).reshape(-1)[0])
+    sy = float(np.asarray(seed_xy, dtype=float).reshape(-1)[1])
+    x_jit = max(0.0, float(x_jitter_m))
+    cx = float(sx + float(rng.uniform(-x_jit, x_jit)))
+    cx = float(np.clip(cx, float(clip_x[0]), float(clip_x[1])))
+
+    y_abs = abs(sy)
+    if randomize_side:
+        side = float(rng.choice([-1.0, 1.0]))
+    else:
+        side = 1.0 if sy >= 0.0 else -1.0
+    cy = float(side * y_abs)
+
+    hw = max(float(container_half_y), 1e-3)
+    py0, py1 = float(play_y[0]), float(play_y[1])
+    y_lo = float(table_y_min) + float(edge_pad)
+    y_hi = float(table_y_max) - float(edge_pad)
+    if cy >= 0.0:
+        clip_y0 = max(cy - hw, py1, y_lo)
+        clip_y1 = min(cy + hw, y_hi)
+    else:
+        clip_y0 = max(cy - hw, y_lo)
+        clip_y1 = min(cy + hw, py0, y_hi)
+    # Degenerate pocket (narrow table): fall back to a thin band around cy.
+    if not (clip_y0 < clip_y1):
+        clip_y0 = float(cy - hw)
+        clip_y1 = float(cy + hw)
+    clip = ((float(clip_x[0]), float(clip_x[1])), (float(clip_y0), float(clip_y1)))
+    return cx, cy, clip
 
 
 # ------------------------------- throw sampler -----------------------------
@@ -453,6 +509,17 @@ def tip_on_side_quat_wxyz(vel_xy, rng: np.random.Generator) -> np.ndarray:
     yaw = float(np.arctan2(v[1], v[0])) if n > 1e-9 else 0.0
     tip = 0.5 * np.pi * float(rng.choice([-1.0, 1.0]))
     q_xyzw = Rotation.from_euler("xyz", [tip, 0.0, yaw]).as_quat()
+    return _xyzw_to_wxyz(q_xyzw)
+
+
+def tip_on_side_static_quat_wxyz(rng: np.random.Generator) -> np.ndarray:
+    """Lay a tall object on its side for a still grasp (Mode 2).
+
+    Long axis along world X so Franka fingers (open along Y at yaw 0) pinch the
+    short diameter, not the tall length. Tip sign (±90° about Y) is random.
+    """
+    tip = 0.5 * np.pi * float(rng.choice([-1.0, 1.0]))
+    q_xyzw = Rotation.from_euler("xyz", [0.0, tip, 0.0]).as_quat()
     return _xyzw_to_wxyz(q_xyzw)
 
 

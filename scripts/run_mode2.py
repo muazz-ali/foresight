@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Foresight Mode 2 — static colored cubes + language (no throw).
+"""Foresight Mode 2 — static household objects + cubes + language (no throw).
 
-All four cubes sit on the table. Language names the grasp target. Speed is
-always 0. Claim throw path stays on ``scripts/run_phase0.py``.
+Each episode puts 2 random objects on the table (rest parked). Beer / bottle
+sit on their side; cubes stay upright. Language names the grasp target.
+Speed is always 0. Claim throw path stays on ``scripts/run_phase0.py``.
 
   conda activate dynamicVLA_isaac
   python scripts/run_mode2.py -n 5 --seed 41 --headless --enable_cameras
@@ -30,11 +31,21 @@ sys.path.insert(0, str(FORESIGHT_ROOT))
 
 def _build_parser() -> argparse.ArgumentParser:
     """CLI for Mode 2 smoke / collect (no speed grid)."""
-    p = argparse.ArgumentParser(description="Foresight Mode 2 static cubes + language")
+    p = argparse.ArgumentParser(
+        description="Foresight Mode 2 static household objects + language"
+    )
     p.add_argument("-n", "--n_simulations", type=int, default=5)
     p.add_argument("-c", "--sim_cfg_file", default=str(DEFAULT_CFG))
     p.add_argument("-o", "--output_dir", default=str(DEFAULT_OUT))
     p.add_argument("--seed", type=int, default=41)
+    p.add_argument(
+        "--force-target",
+        default=None,
+        help=(
+            "Pin the grasp target category each episode (e.g. beer, cube_red). "
+            "All listed Mode-2 objects still spawn; language names this one."
+        ),
+    )
     p.add_argument("--save", action="store_true", default=True)
     p.add_argument("--no-save", action="store_false", dest="save")
     p.add_argument("--debug", action="store_true", default=True)
@@ -88,7 +99,7 @@ def run(args, scene, sm) -> dict:
     attempts = successes = 0
     t0 = time.time()
     log = logging.getLogger()
-    log_section(log, "Mode 2  (static cubes + language)")
+    log_section(log, "Mode 2  (static objects + language)")
 
     while attempts < n:
         seed = seed0 + attempts
@@ -113,11 +124,20 @@ def run(args, scene, sm) -> dict:
                     )
                 ),
             )
+            # Mode-2 open box: freeze near the rim (long beer can't go deep).
+            sc = (
+                scene.cfg.get("scene")
+                if isinstance(getattr(scene, "cfg", None), dict)
+                and isinstance(scene.cfg.get("scene"), dict)
+                else {}
+            )
+            z_place_max = float(sc.get("z_placed_max_above_container_m", 0.05))
             success = episode_success(
                 episode,
                 z_lift_min=float(sm.lift_height_m),
                 container_xy_tol=float(sm.place_xy_tol),
                 place_stage=int(sm.stage_schema.done),
+                z_placed_max_above_container=z_place_max,
             )
         except Exception as ex:
             logging.exception("Episode crashed (seed=%s): %s", seed, ex)
@@ -249,7 +269,7 @@ def main() -> None:
     from sim.state_machine_logs import log_event, log_section
 
     log = logging.getLogger()
-    log_section(log, "Mode 2  (static cubes + language)")
+    log_section(log, "Mode 2  (static objects + language)")
     log_event(log, f"Log file: {log_path}")
     log_event(log, f"Cfg: {args.sim_cfg_file}")
 
@@ -274,8 +294,17 @@ def main() -> None:
         )
         if int(getattr(scene, "_mode", 1)) != 2:
             raise RuntimeError("Phase0Scene did not enter mode 2")
+        if args.force_target:
+            want = str(args.force_target)
+            if want not in scene._mode2_cubes:
+                raise KeyError(
+                    f"--force-target {want!r} not in Mode-2 objects "
+                    f"{sorted(scene._mode2_cubes)}"
+                )
+            scene._mode2_force_target = want
+            log_event(log, f"Force target: {want}")
         sm = StateMachineClass(cfg, dt=scene.dt)
-        log_event(log, f"Cubes: {list(scene._mode2_cubes)}")
+        log_event(log, f"Objects: {list(scene._mode2_cubes)}")
         run(args, scene, sm)
     except Exception:
         logging.exception("Mode 2 run failed")

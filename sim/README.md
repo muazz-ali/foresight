@@ -6,7 +6,7 @@ How the state machine works: [`STATE_MACHINE.md`](STATE_MACHINE.md).
 | Path | What it does |
 |---|---|
 | `phase0_cfg.yaml` | Throw / claim entry — `include:` of the four files below |
-| `mode2_cfg.yaml` | Static cubes + language — same includes, Mode-2 overrides only |
+| `mode2_cfg.yaml` | Static household + cubes + language — 2 random on table/episode; tip beer/bottle |
 | `cfg/collect.yaml` | Cameras, robot, scene, lights, paths, sim clock |
 | `cfg/state_machine.yaml` | State-machine stages + `claim_height` (centre aim, `z_slack`) |
 | `cfg/training.yaml` | Demo delay numbers for the **policy** pack (`policy_training_delay`) |

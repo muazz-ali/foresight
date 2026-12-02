@@ -1,7 +1,10 @@
-# Foresight Mode 2 — static colored cubes + language (no throw).
+# Foresight Mode 2 — static objects + language (no throw).
 #
 # Same stack as phase0 via sim/cfg/. Only Mode-2 differences live here.
 # Units: metres, seconds, m/s (SI).
+#
+# Grasp pose (why): beer / bottle on their side so finger gap sees the short
+# diameter. Colored cubes stay upright (shape/color for policy diversity).
 
 include:
   - cfg/collect.yaml
@@ -10,26 +13,58 @@ include:
   - cfg/evaluation.yaml
 
 # -----------------------------------------------------------------------------
-# Mode 2 scene — four static cubes; language names the grasp target
+# Mode 2 scene — static meshes; language names the grasp target
 # -----------------------------------------------------------------------------
 scene:
   mode: 2
   # basic_block.usd is a dependency mesh next to each color block — not graspable.
   exclude_usd_objects:
   - basic_block
-  tip_roll_categories: []
+  - tomato
+  - potato
+  # Horizontal sit (long axis along world X). Cubes are NOT listed → upright.
+  tip_roll_categories:
+  - beer
+  - bottle
+  # Long tipped meshes need a big box (bowls are too small for bottle length).
+  long_objects:
+  - beer
+  - bottle
+  long_objects_container:
+  - box
+  # Keep only the ~24×12 cm box family; --seed / asset_seed picks among them.
+  long_object_container_min_xy_m: [0.24, 0.12]
+  # Long tipped beer (~23.5 cm) vs 24.2 cm boxes: keep a thin XY pad.
+  min_container_xy_margin_m: 0.005
+  # Open cardboard box: object may stick above the rim.
+  open_container_categories:
+  - bowl
+  - box
+  # 24×12 boxes are 12.2 cm wide — thin finger pad so beer/bottle still fit.
+  min_container_finger_clearance_m: 0.03
   throw_randomness: 0.0
+  max_object_width_m: 0.09
   object_categories:
+  - beer
+  - bottle
+  # Colored cubes (upright) — shape/color diversity for the policy.
   - cube_blue
   - cube_red
   - cube_green
   - cube_yellow
+  # Each episode: only this many random meshes on the table (rest parked under floor).
+  mode2_n_on_table: 2
   # Layout: min centre–centre gap and keep clear of the bowl.
   mode2_min_separation_m: 0.12
   mode2_container_clearance_m: 0.15
-  mode2_max_place_tries: 80
+  mode2_max_place_tries: 160
+  # Freeze-at-release place: long beer sits near the rim, not deep in the box.
+  z_placed_max_above_container_m: 0.12
 
-# Shorter lift / tighter slip for still cubes (defaults otherwise from cfg/).
+# Shorter lift / tighter slip for still objects (defaults otherwise from cfg/).
+# Open a bit ABOVE the rim so a long tipped beer does not jam against the walls
+# while the hand is still holding it (smoke: hung forever in lower @ ~1 cm short).
 state_machine_params:
   lift_height_m: 0.05
   robot_distance_to_object_m: 0.05
+  release_below_rim_m: -0.02

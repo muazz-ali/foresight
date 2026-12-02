@@ -534,10 +534,31 @@ def test_go_home_rises_above_the_rim_before_crossing(sm):
     cmd = sm.step(_state(obj, np.zeros(3), 0.0), ee, sm._down_quat)
     assert np.allclose(cmd.position[:2], start[:2])
     assert cmd.position[2] == pytest.approx(sm._clear_z())
-    for i in range(1, 60):
-        ee = ee + 0.5 * (cmd.position - ee)  # crude lagging arm
-        cmd = sm.step(_state(obj, np.zeros(3), i * sm.dt), ee, sm._down_quat)
-    assert np.linalg.norm(ee[:2] - sm.init_pose[:2]) < np.linalg.norm(start[:2] - sm.init_pose[:2])
+    assert not sm._home_crossing
+    # Arrive at the clear pose (closed-loop arm lag is checked in Isaac, not here).
+    ee = sm._rise_pose().copy()
+    cmd = sm.step(_state(obj, np.zeros(3), sm.dt), ee, sm._down_quat)
+    assert sm._home_crossing
+    assert np.allclose(cmd.position, sm.init_pose[:3])
+
+
+def test_go_home_does_not_cross_early_on_z_alone(sm):
+    """A hand that only gains a little Z must keep rising — not cut diagonally home.
+
+    Old gate used ``ee_z >= clear - arrived`` and started the home move while
+    still inside the box walls (Mode-2 beer drag-out).
+    """
+    sm.stage = STAGE_HOME
+    ee = np.array([0.50, 0.30, 0.06])
+    obj = np.array([0.50, 0.30, 0.04])
+    sm.step(_state(obj, np.zeros(3), 0.0), ee, sm._down_quat)
+    clear = float(sm._clear_z())
+    # Old Z-only gate would have crossed here (within arrived_m of clear).
+    ee = np.array([0.50, 0.30, clear - sm.arrived_m + 0.005])
+    cmd = sm.step(_state(obj, np.zeros(3), sm.dt), ee, sm._down_quat)
+    assert not sm._home_crossing
+    assert cmd.position[2] == pytest.approx(clear)
+    assert np.allclose(cmd.position[:2], [0.50, 0.30])
 
 
 def test_home_radius_is_a_ball_around_the_start(sm):
