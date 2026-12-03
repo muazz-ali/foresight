@@ -19,8 +19,11 @@ WHAT THE POLICY SEES
     check: if the policy really uses the numbers, success should drop a lot.
     It cannot be mixed with `--cond-source filter`.
   `--claim-timing on` enables DelayInjection. Network inputs share one capture
-    time t_c; the pack uses Δ_est (reported), never the true applied Δ; robot
-    proprio is rolled forward from arm targets actually sent to t_c + Δ_est.
+    time t_c; the pack uses Δ_est (reported), never the true applied Δ.
+  Proprio roll-forward follows the checkpoint's ``label_shift`` flag (not the
+    claim-timing switch): last sent command before t_c + Δ_est; measured state
+    when Δ_est < h/2. Rel cond is rebuilt from the rolled hand.
+  `--delta-est-bias` / `--delta-est-jitter` make Δ_est ≠ applied (Task 16).
   `--forecast-rel on` decodes actions as offsets from the object forecast.
 
 WHAT SUCCESS LOOKS LIKE (see foresight_plan.md for the real gate text)
@@ -184,6 +187,18 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["on", "off"],
         default="off",
         help="Use DelayInjection reported Δ for the 5-D pack (claim path).",
+    )
+    p.add_argument(
+        "--delta-est-bias",
+        type=float,
+        default=0.0,
+        help="Add this many seconds to Δ_est (Task 16: exercise streamer Δ−Δ_est).",
+    )
+    p.add_argument(
+        "--delta-est-jitter",
+        type=float,
+        default=0.0,
+        help="Gaussian std (s) on Δ_est each replan. 0 = none. Task 16.",
     )
     p.add_argument(
         "--forecast-rel",
@@ -794,7 +809,9 @@ def run_episode_policy(
 
         claim_delay = DelayInjection.from_cfg(scene.cfg, seed=int(seed))
         claim_delay.set_eval_delta(float(sanity.get("claim_eval_delta_s", 0.0)))
-    # Arm targets actually sent (time, 8-D). Proprio rolls forward from these.
+    # Arm targets actually sent (time, 8-D). Proprio rolls forward from these
+    # when the checkpoint was trained with label_shift (foresight_policy.json).
+    label_shift = bool(frames.get("label_shift", False))
     sent_t: list[float] = []
     sent_a: list[np.ndarray] = []
     ee0, q0 = scene.get_ee_pose()
@@ -802,6 +819,8 @@ def run_episode_policy(
     sent_a.append(
         np.concatenate([ee0, q0, [float(scene.get_gripper_open())]]).astype(np.float64)
     )
+    # Seeded noise for --delta-est-jitter (streamer absorbs Δ − Δ_est).
+    delta_est_rng = np.random.default_rng(int(seed) ^ 0xDE17A)
 
     # ===== MAIN EPISODE LOOP =====
     # One turn = one sim step:
@@ -830,6 +849,13 @@ def run_episode_policy(
             # Pack / proprio roll use Δ_est (reported). Motions use applied.
             delta_est = float(samp.reported_delta_s)
             delta_applied = float(samp.applied_delta_s)
+        # Task 16: optional bias/jitter so Δ_est ≠ applied and the streamer works.
+        bias = float(sanity.get("delta_est_bias", 0.0) or 0.0)
+        jit = float(sanity.get("delta_est_jitter", 0.0) or 0.0)
+        if bias != 0.0 or jit > 0.0:
+            noise = float(delta_est_rng.normal(0.0, jit)) if jit > 0.0 else 0.0
+            delta_est = max(0.0, float(delta_est) + bias + noise)
+        if claim_delay is not None or bias != 0.0 or jit > 0.0:
             sanity["_pack_delta"] = delta_est
         else:
             sanity["_pack_delta"] = None
@@ -892,15 +918,32 @@ def run_episode_policy(
         cond = aux_used["cond"]
         now_k = t * dt  # step clock for the buffer (the plan's obs is lat_steps older)
         if will_replan:
-            if claim_delay is not None:
-                # Claim path: hand numbers at t_c + Δ_est from targets we sent.
+            # Roll when the checkpoint used label_shift (not the --claim-timing flag).
+            # Δ_est < h/2 → keep measured state (matches training shift=0).
+            if label_shift and float(d_est) >= 0.5 * float(dt):
                 from control import overwrite_batch_proprio, roll_proprio_from_targets
+                from policy.transforms import cond_to_model
 
                 fallback = batch_used["observation.state"][0, :8].detach().cpu().numpy()
                 rolled = roll_proprio_from_targets(
                     sent_t, sent_a, float(t_obs) + float(d_est), fallback=fallback
                 )
                 overwrite_batch_proprio(batch_used, rolled)
+                # Rel cond was built with the measured hand; rebuild from rolled XYZ.
+                if (
+                    frames.get("cond_frame") == "rel"
+                    and not zero_conditioning
+                    and aux_used.get("cond") is not None
+                ):
+                    model_cond = cond_to_model(
+                        aux_used["cond"], rolled[:3], "rel"
+                    ).astype(np.float32)
+                    st = batch_used["observation.state"].clone()
+                    n_cond = int(st.shape[-1]) - 8
+                    st[0, 8:] = torch.as_tensor(
+                        model_cond[:n_cond], dtype=st.dtype, device=st.device
+                    )
+                    batch_used["observation.state"] = st
             # Seeded flow-matching noise (else LeRobot draws torch.normal unseeded).
             noise = torch.randn(noise_shape, generator=noise_gen, device=device)
             with torch.inference_mode():
@@ -1606,6 +1649,8 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
                     "cond_donor_seed": _donor_seed(getattr(args, "cond_donor_dir", None), speed, seed),
                     "claim_timing": getattr(args, "claim_timing", "off") == "on",
                     "claim_eval_delta_s": float(getattr(args, "inject_latency_s", 0.0) or 0.0),
+                    "delta_est_bias": float(getattr(args, "delta_est_bias", 0.0) or 0.0),
+                    "delta_est_jitter": float(getattr(args, "delta_est_jitter", 0.0) or 0.0),
                     "forecast_rel": getattr(args, "forecast_rel", "off") == "on",
                 },
                 close_gate=(

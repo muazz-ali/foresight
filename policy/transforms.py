@@ -78,6 +78,7 @@ class AugConfig:
     #     SAME Δ builds the token and the labels;
     #   * the label chunk starts at t + Δ (the motion when it lands), so the
     #     dataset must load chunk_size + max_shift_steps actions;
+    #   * proprio = last command before t+Δ (act[shift−1]); shift=0 keeps measured;
     #   * p̂z comes from the logged pack (collect-time Z latch), not the centre.
     label_shift: bool = False
     chunk_size: int = 25
@@ -280,8 +281,10 @@ class PolicyDataset(Dataset):
                 "PolicyDataset needs observation.oracle_state or observation.conditioning"
             )
         if self.aug.label_shift and "action" in item:
-            # Label chunk = motions from t+Δ on. Proprio = commanded arm target
-            # live at t+Δ (same Δ as the token) — not the measured pose at capture.
+            # Label chunk = motions from t+Δ on. Proprio = last command already
+            # executed *before* t+Δ (same Δ as the token). Using act_all[shift]
+            # would equal label[0] and let the net copy input → first output.
+            # shift=0 (Δ < h/2): keep the measured state at t_c.
             n = int(self.aug.chunk_size)
             act_all = torch.as_tensor(item["action"], dtype=torch.float32)
             if act_all.shape[0] < shift + n:
@@ -289,14 +292,15 @@ class PolicyDataset(Dataset):
                     f"label_shift needs {shift + n} actions, dataset gave {act_all.shape[0]}; "
                     "load chunk_size + extra_action_steps() action timestamps"
                 )
-            rolled = act_all[shift, :PROPRIO_DIM].clone()
-            if state_seq is not None:
-                state_seq = state_seq.clone()
-                state_seq[..., :PROPRIO_DIM] = rolled
-                state_last = state_seq[-1]
-            else:
-                state_last = state_last.clone()
-                state_last[:PROPRIO_DIM] = rolled
+            if shift >= 1:
+                rolled = act_all[shift - 1, :PROPRIO_DIM].clone()
+                if state_seq is not None:
+                    state_seq = state_seq.clone()
+                    state_seq[..., :PROPRIO_DIM] = rolled
+                    state_last = state_seq[-1]
+                else:
+                    state_last = state_last.clone()
+                    state_last[:PROPRIO_DIM] = rolled
             item["action"] = act_all[shift : shift + n].clone()
             if "action_is_pad" in item:
                 item["action_is_pad"] = torch.as_tensor(item["action_is_pad"])[shift : shift + n]

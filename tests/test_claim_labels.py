@@ -15,6 +15,8 @@ ORACLE = np.concatenate([P, V, np.zeros(6), [0.0], [1.0]])
 EXTRA = 6  # round(0.2 / dt)
 # Distinct target per step so the slice start is readable from the labels.
 ACT = np.array([[0.40 + 0.001 * i, 0.02, 0.05, 0, 1, 0, 0, 1] for i in range(CHUNK + EXTRA)])
+# Measured hand at capture (shift=0 keeps this; must differ from ACT[0]).
+MEASURED = np.array([0.48, 0.05, 0.10, 0, 1, 0, 0, 1], dtype=np.float64)
 
 
 class _Base:
@@ -23,7 +25,7 @@ class _Base:
 
     def __getitem__(self, i):
         return {
-            "observation.state": torch.tensor([0.48, 0.05, 0.10, 0, 1, 0, 0, 1], dtype=torch.float32),
+            "observation.state": torch.tensor(MEASURED, dtype=torch.float32),
             "action": torch.tensor(ACT, dtype=torch.float32),
             "observation.oracle_state": torch.tensor(ORACLE, dtype=torch.float32),
             "observation.conditioning": torch.tensor([0.0, 0.0, PZ_LOGGED, 0.0, 0.0], dtype=torch.float32),
@@ -57,8 +59,13 @@ def test_slice_starts_at_shift_and_token_uses_same_delta():
         np.testing.assert_allclose(tok[1], P[1] + V[1] * shift * DT, atol=1e-5)
         assert it["action"].shape == (CHUNK, 8)
         np.testing.assert_allclose(it["action"].numpy(), ACT[shift: shift + CHUNK], atol=1e-6)
-        # Proprio = commanded arm target at t+Δ (rolled), not the capture-time pose.
-        np.testing.assert_allclose(st[:8], ACT[shift], atol=1e-6)
+        # Proprio = last command before t+Δ (shift−1); shift=0 → measured at t_c.
+        # Must not equal action[0] (= ACT[shift]), or the net can copy input → out.
+        if shift == 0:
+            np.testing.assert_allclose(st[:8], MEASURED, atol=1e-6)
+        else:
+            np.testing.assert_allclose(st[:8], ACT[shift - 1], atol=1e-6)
+        assert not np.allclose(st[:8], it["action"].numpy()[0], atol=1e-6)
     assert shifts == set(range(EXTRA + 1))
 
 

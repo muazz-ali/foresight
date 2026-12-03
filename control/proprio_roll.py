@@ -18,14 +18,16 @@ def roll_proprio_from_targets(
     *,
     fallback: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return the last commanded 8-D target due at or before ``t_query``.
+    """Return the last commanded 8-D target already executed *before* ``t_query``.
 
     ``times[i]`` is when target ``targets[i]`` was sent (or became due).
     Callers use this for the proprio the policy reads at plan time:
 
         proprio = roll_proprio_from_targets(sent_t, sent_a, t_c + delta_est)
 
-    Empty log → ``fallback`` (or zeros). Targets must be absolute EE pose + grip.
+    Strictly before ``t_query`` so the command that becomes due *at* ``t_c + Δ``
+    (label slot 0) is not fed back as input. Empty log → ``fallback`` (or zeros).
+    Targets must be absolute EE pose + grip.
     """
     t = np.asarray(times, dtype=np.float64).reshape(-1)
     if t.size == 0:
@@ -39,8 +41,8 @@ def roll_proprio_from_targets(
         raise ValueError(f"times {t.shape} vs targets {a.shape}")
     if a.shape[1] < 8:
         raise ValueError(f"targets must be ≥8-D (got {a.shape[1]})")
-    # Newest command with time ≤ t_query (arm tracks the last due target).
-    i = int(np.searchsorted(t, float(t_query), side="right")) - 1
+    # Newest command with time < t_query (exclude the one that starts at t_query).
+    i = int(np.searchsorted(t, float(t_query), side="left")) - 1
     if i < 0:
         if fallback is None:
             return a[0, :8].copy()

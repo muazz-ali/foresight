@@ -17,11 +17,13 @@ def _act(x: float) -> np.ndarray:
     return a
 
 
-def test_roll_picks_last_target_due_at_query():
+def test_roll_picks_last_target_before_query():
+    # Strictly before t_query: command stamped exactly at query time is excluded
+    # (that slot is label[0], not proprio).
     times = [0.0, 0.1, 0.2]
     targets = [_act(0.40), _act(0.41), _act(0.42)]
     np.testing.assert_allclose(roll_proprio_from_targets(times, targets, 0.15)[0], 0.41)
-    np.testing.assert_allclose(roll_proprio_from_targets(times, targets, 0.20)[0], 0.42)
+    np.testing.assert_allclose(roll_proprio_from_targets(times, targets, 0.20)[0], 0.41)
     np.testing.assert_allclose(roll_proprio_from_targets(times, targets, 0.25)[0], 0.42)
 
 

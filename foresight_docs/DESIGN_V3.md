@@ -74,9 +74,17 @@ streamer, re-anchor, IK/feed-forward.
 
 - One `t_c` for images, object state, robot state in every network input.
 - The pack/forecast uses **Δ_est**; motions run at the **applied** Δ.
-- Robot roll-forward from **sent** targets, not measured physics.
+- Robot roll-forward from **sent** targets, not measured physics. “State at
+  `t_c + Δ`” means the last command already executed *before* `t_c + Δ` (not the
+  command that becomes due at that instant — that is label slot 0). When
+  `Δ_est < h/2`, use the measured state at `t_c`.
 - Labels: `d_k = u(t_c + Δ + k·h) − p(t_c + Δ + k·h)`, one Δ per sample shared by
   roll-forward, forecast and labels. Notation: `u` = end-effector command, `a` = acceleration.
+- **Sim vs hardware roll-forward.** Eval often sets `Δ_est` = injected latency `L`,
+  so `t_c + Δ_est` is “now” and every needed command is already in the sent log.
+  On real async inference (hardware tier, TASKS P3), `t_c + Δ_est` is in the
+  future: roll-forward must also include queued but not-yet-sent moves
+  (VLASH-style). Do not treat the sim log-only roll as complete for deploy.
 
 ## 5. Measured so far
 
