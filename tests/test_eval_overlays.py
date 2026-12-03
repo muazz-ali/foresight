@@ -61,8 +61,9 @@ class FakeScene:
     def get_finger_gap_m(self):
         return 0.08  # fully open
 
-    def set_ee_target(self, pos, quat, grip):
+    def set_ee_target(self, pos, quat, grip, vel_w=None):
         self.targets.append(np.asarray(pos, dtype=float).copy())
+        self.vel_w = vel_w
 
     def step(self, *, kinematic_object, attach_object=False, freeze_object=False):
         self.t += self.dt

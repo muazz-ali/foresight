@@ -74,11 +74,61 @@ def load_dataset(root: Path) -> list[dict]:
         if len(frames) != len(df):
             raise ValueError(f"episode {ep}: {len(frames)} frames vs {len(df)} rows")
         imgs = np.stack([np.asarray(Image.open(f).convert("RGB")) for f in frames])
+        # Gripper from observation.state last channel (1=open, 0=closed) — used for pre-grasp cut.
+        state = np.stack(df["observation.state"].to_numpy()).astype(np.float64)
         eps.append({"ep": ep, "t": df["timestamp"].to_numpy(np.float64),
-                    "pos": oracle[:, 0:3], "vel": oracle[:, 3:6], "img": imgs})
+                    "pos": oracle[:, 0:3], "vel": oracle[:, 3:6], "img": imgs,
+                    "gripper": state[:, -1]})
     if not eps:
         raise FileNotFoundError(f"no parquet episodes under {root / 'data'}")
     return eps
+
+
+def pre_grasp_mask(e: dict) -> np.ndarray:
+    """True on frames before the gripper closes (object not yet picked).
+
+    Prefer gripper channel when present; fall back to object-z lift if missing.
+    """
+    g = e.get("gripper")
+    if g is not None and np.any(g < 0.5):
+        first = int(np.argmax(g < 0.5))
+        m = np.zeros(len(g), dtype=bool)
+        m[:first] = True
+        return m
+    z = e["pos"][:, 2]
+    return z <= z[0] + 0.01
+
+
+def pick_eps(eps_sorted: list[dict], ids: list[int] | None) -> list[dict]:
+    """Select episodes by id list; None means unused split."""
+    if ids is None:
+        return []
+    by = {e["ep"]: e for e in eps_sorted}
+    missing = [i for i in ids if i not in by]
+    if missing:
+        raise KeyError(f"episode ids not in dataset: {missing}")
+    return [by[i] for i in ids]
+
+
+def open_loop_px(model, e: dict, uv_true: np.ndarray, size: int, device: str, pre: np.ndarray) -> np.ndarray:
+    """Teacher-forced pixel error on pre-grasp frames (crop from true prev UV).
+
+    Use this to spot overfitting: low open-loop on train + high on val = memorization;
+    high open-loop on both = model/label bug, not just closed-loop drift.
+    """
+    import torch
+
+    model.eval()
+    tmpl = crop(e["img"][0], uv_true[0, 0], uv_true[0, 1], size)[0]
+    err = []
+    with torch.inference_mode():
+        for k in np.where(pre)[0]:
+            c = uv_true[max(k - 1, 0)]
+            cr, org = crop(e["img"][k], c[0], c[1], size)
+            p = model(to_tensor(cr[None], tmpl[None], device))[0].cpu().numpy()
+            uv = org + p * (size - 1)
+            err.append(float(np.linalg.norm(uv - uv_true[k])))
+    return np.asarray(err, dtype=np.float64)
 
 
 # ----------------------------------------------------------------- pure helpers
@@ -220,6 +270,35 @@ def run_baseline(cfg: dict, e: dict):
     return np.asarray(xy, dtype=np.float64), np.asarray(vel, dtype=np.float64)
 
 
+def corrupt_episode(e: dict, rng: np.random.Generator, *, noise_std: float, blur_k: int,
+                    brightness: float) -> dict:
+    """Eval-only image stress: Gaussian noise, optional blur, per-frame brightness.
+
+    Does not touch labels. Call on a copy before tracking so train stays clean.
+    """
+    try:
+        import cv2
+    except ImportError as exc:
+        raise ImportError("cv2 required for --eval-blur-k / realism stress") from exc
+    imgs = e["img"].copy()
+    ksz = int(blur_k)
+    if ksz > 0 and ksz % 2 == 0:
+        ksz += 1  # GaussianBlur needs an odd kernel
+    for i in range(len(imgs)):
+        x = imgs[i].astype(np.float32)
+        if brightness > 0:
+            x *= 1.0 + float(rng.uniform(-brightness, brightness))
+        if noise_std > 0:
+            x += rng.normal(0.0, noise_std, size=x.shape)
+        x = np.clip(x, 0, 255).astype(np.uint8)
+        if ksz >= 3:
+            x = cv2.GaussianBlur(x, (ksz, ksz), 0)
+        imgs[i] = x
+    out = dict(e)
+    out["img"] = imgs
+    return out
+
+
 def score(cam, e: dict, uv_pred: np.ndarray, n_vel: int, pre_lift: np.ndarray, xy=None, vel=None) -> dict:
     """Errors vs oracle. Learned: lift pixels at the true centre height, then CV-fit velocity."""
     if xy is None:
@@ -258,15 +337,31 @@ def main() -> None:
     ap.add_argument("--out", default=str(ROOT / "data" / "diag" / "m1_fast_head"))
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--crop", type=int, default=128)
-    ap.add_argument("--epochs", type=int, default=40)
+    ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--jitter-px", type=float, default=6.0, help="crop-centre error seen in training")
     ap.add_argument("--color-jitter", type=float, default=0.2)
-    ap.add_argument("--val-episodes", type=int, default=4)
+    ap.add_argument("--val-episodes", type=int, default=4,
+                    help="legacy: last N episodes as val (ignored if --train-eps set)")
+    ap.add_argument("--train-eps", type=int, nargs="+", default=None,
+                    help="explicit train episode ids (e.g. 0..11 16 17)")
+    ap.add_argument("--val-eps", type=int, nargs="+", default=None,
+                    help="explicit val episode ids")
+    ap.add_argument("--test-eps", type=int, nargs="+", default=None,
+                    help="explicit test episode ids (scored, not trained)")
     ap.add_argument("--n-vel", type=int, default=10, help="frames in the velocity fit")
     ap.add_argument("--reseed-every", type=int, default=7, help="VLA re-point period (frames); 0=never")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--load", default=None,
+                    help="load siam.pt and skip training (for eval-only stress / re-score)")
+    # Eval-only realism stress (train images stay clean).
+    ap.add_argument("--eval-noise-std", type=float, default=0.0,
+                    help="Gaussian sensor noise σ in pixel units (0-255 scale) at eval")
+    ap.add_argument("--eval-blur-k", type=int, default=0,
+                    help="Gaussian blur kernel size at eval (0=off; odd, e.g. 5)")
+    ap.add_argument("--eval-brightness", type=float, default=0.0,
+                    help="Per-frame brightness jitter ±fraction at eval (e.g. 0.2)")
     a = ap.parse_args()
 
     import torch
@@ -281,54 +376,120 @@ def main() -> None:
     eps = load_dataset(Path(a.root))
     uv = {e["ep"]: np.stack([cam.project(p) for p in e["pos"]]) for e in eps}
     eps_sorted = sorted(eps, key=lambda e: e["ep"])
-    val, tr = eps_sorted[-a.val_episodes:], eps_sorted[:-a.val_episodes]
-    print(f"train {len(tr)} eps / {sum(len(e['t']) for e in tr)} frames; "
-          f"val {len(val)} eps / {sum(len(e['t']) for e in val)} frames")
+    if a.train_eps is not None:
+        tr = pick_eps(eps_sorted, a.train_eps)
+        val = pick_eps(eps_sorted, a.val_eps)
+        test = pick_eps(eps_sorted, a.test_eps)
+        used = set(a.train_eps) | set(a.val_eps or []) | set(a.test_eps or [])
+        leftover = [e["ep"] for e in eps_sorted if e["ep"] not in used]
+        if leftover:
+            print(f"warning: episodes not in any split: {leftover}")
+    else:
+        val, tr = eps_sorted[-a.val_episodes:], eps_sorted[:-a.val_episodes]
+        test = []
+    print(f"train {len(tr)} eps {[e['ep'] for e in tr]} / {sum(len(e['t']) for e in tr)} frames")
+    print(f"val   {len(val)} eps {[e['ep'] for e in val]} / {sum(len(e['t']) for e in val)} frames")
+    print(f"test  {len(test)} eps {[e['ep'] for e in test]} / {sum(len(e['t']) for e in test)} frames")
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     model = build_model().to(a.device)
-    losses = train(model, tr, uv, a.crop, a, rng)
-    torch.save(model.state_dict(), out / "siam.pt")
+    if a.load:
+        # Eval-only path: reuse a trained head (stress tests should not retrain).
+        model.load_state_dict(torch.load(a.load, map_location=a.device, weights_only=True))
+        losses = []
+        print(f"loaded {a.load} (skip train)", flush=True)
+    else:
+        losses = train(model, tr, uv, a.crop, a, rng)
+        torch.save(model.state_dict(), out / "siam.pt")
 
-    agg = {k: {"pos_mm_all": [], "vel_cms_all": [], "pos_mm_pre": [], "vel_cms_pre": []}
-           for k in ("learned_reseed", "learned_noreseed", "hsv_kalman")}
-    px_err, lat = [], []
-    for e in val:
-        ut = uv[e["ep"]]
-        pre = e["pos"][:, 2] <= e["pos"][0, 2] + 0.01  # before the object is lifted
-        u_rs, ms = run_learned(model, e, ut[0], ut, a.crop, a.reseed_every, a.device)
-        u_nr, _ = run_learned(model, e, ut[0], ut, a.crop, 0, a.device)
-        lat += ms
-        px_err.append(np.linalg.norm(u_rs - ut, axis=1))
-        bxy, bvel = run_baseline(cfg, e)
-        rows = {"learned_reseed": score(cam, e, u_rs, a.n_vel, pre),
-                "learned_noreseed": score(cam, e, u_nr, a.n_vel, pre),
-                "hsv_kalman": score(cam, e, None, a.n_vel, pre, xy=bxy, vel=bvel)}
-        for k, r in rows.items():
-            for f in agg[k]:
-                agg[k][f].append(r[f])
-        ub = np.array([cam.project(np.r_[p, z]) if np.all(np.isfinite(p)) else [np.nan, np.nan]
-                       for p, z in zip(bxy, e["pos"][:, 2])])
-        write_video(out / f"val_ep{e['ep']:03d}.mp4", e, ut, u_rs, ub)
+    def eval_split(name: str, split: list[dict], write_vid: bool) -> dict:
+        """Closed-loop + open-loop scores on one split; pre = before gripper close."""
+        if not split:
+            return {}
+        trackers = ("learned_reseed", "learned_noreseed", "hsv_kalman", "hsv_cv")
+        agg = {k: {"pos_mm_all": [], "vel_cms_all": [], "pos_mm_pre": [], "vel_cms_pre": []}
+               for k in trackers}
+        px_err_pre, ol_px, lat, per_ep = [], [], [], []
+        stress = a.eval_noise_std > 0 or a.eval_blur_k > 0 or a.eval_brightness > 0
+        for e0 in split:
+            # Eval-only corrupt; labels / oracle stay on the clean episode.
+            e = (corrupt_episode(e0, rng, noise_std=a.eval_noise_std, blur_k=a.eval_blur_k,
+                                 brightness=a.eval_brightness) if stress else e0)
+            ut = uv[e["ep"]]
+            pre = pre_grasp_mask(e0)
+            u_rs, ms = run_learned(model, e, ut[0], ut, a.crop, a.reseed_every, a.device)
+            u_nr, _ = run_learned(model, e, ut[0], ut, a.crop, 0, a.device)
+            lat += ms
+            px_pre = np.linalg.norm(u_rs - ut, axis=1)[pre]
+            px_err_pre.append(px_pre)
+            ol = open_loop_px(model, e, ut, a.crop, a.device, pre)
+            ol_px.append(ol)
+            bxy, bvel = run_baseline(cfg, e)
+            # hsv_cv: same CV window as learned — fair same-frame velocity comparison.
+            rows = {"learned_reseed": score(cam, e0, u_rs, a.n_vel, pre),
+                    "learned_noreseed": score(cam, e0, u_nr, a.n_vel, pre),
+                    "hsv_kalman": score(cam, e0, None, a.n_vel, pre, xy=bxy, vel=bvel),
+                    "hsv_cv": score(cam, e0, None, a.n_vel, pre, xy=bxy, vel=None)}
+            for k, r in rows.items():
+                for f in agg[k]:
+                    agg[k][f].append(r[f])
+            per_ep.append({
+                "ep": e["ep"], "n_pre": int(pre.sum()),
+                "learned_reseed_pos_mm": err_stats(rows["learned_reseed"]["pos_mm_pre"]),
+                "learned_reseed_vel_cms": err_stats(rows["learned_reseed"]["vel_cms_pre"]),
+                "hsv_pos_mm": err_stats(rows["hsv_kalman"]["pos_mm_pre"]),
+                "hsv_kalman_vel_cms": err_stats(rows["hsv_kalman"]["vel_cms_pre"]),
+                "hsv_cv_vel_cms": err_stats(rows["hsv_cv"]["vel_cms_pre"]),
+                "open_loop_px": err_stats(ol),
+                "closed_loop_px_reseed": err_stats(px_pre),
+            })
+            if write_vid:
+                ub = np.array([cam.project(np.r_[p, z]) if np.all(np.isfinite(p)) else [np.nan, np.nan]
+                               for p, z in zip(bxy, e0["pos"][:, 2])])
+                write_video(out / f"{name}_ep{e['ep']:03d}.mp4", e, ut, u_rs, ub)
+        def _cat(vs: list) -> np.ndarray:
+            return np.concatenate(vs) if vs else np.array([])
 
-    report = {"data": {"root": a.root, "train_eps": [e["ep"] for e in tr], "val_eps": [e["ep"] for e in val],
-                       "speeds_note": "single speed per dataset; see oracle |v|"},
-              "speed_mps_median": float(np.median(np.concatenate(
-                  [np.linalg.norm(e["vel"][:, :2], axis=1) for e in val]))),
-              "train_l1_px": losses, "args": vars(a),
-              "learned_px_err_reseed": err_stats(np.concatenate(px_err)),
-              "learned_step_ms_incl_host": err_stats(np.array(lat)),
-              "gate": {"pos_rmse_mm_for_2cms": 6.1, "pos_rmse_mm_for_3cms": 9.1,
-                       "pos_max_mm": 10.0, "vel_rmse_cms": [2.0, 3.0]}}
-    for k, d in agg.items():
-        report[k] = {f: err_stats(np.concatenate(v)) for f, v in d.items()}
+        block = {k: {f: err_stats(_cat(v)) for f, v in d.items()} for k, d in agg.items()}
+        block["learned_px_err_reseed_pre"] = err_stats(_cat(px_err_pre))
+        block["open_loop_px_pre"] = err_stats(_cat(ol_px))
+        block["learned_step_ms_incl_host"] = err_stats(np.array(lat) if lat else np.array([]))
+        block["per_episode"] = per_ep
+        return block
+
+    report = {
+        "data": {"root": a.root, "train_eps": [e["ep"] for e in tr],
+                 "val_eps": [e["ep"] for e in val], "test_eps": [e["ep"] for e in test],
+                 "pre_grasp": "frames before gripper < 0.5 (object not yet picked)",
+                 "speeds_note": "single speed per dataset; see oracle |v|"},
+        "train_l1_px": losses, "args": vars(a),
+        "gate": {"pos_rmse_mm_for_2cms": 6.1, "pos_rmse_mm_for_3cms": 9.1,
+                 "pos_max_mm": 10.0, "vel_rmse_cms": [2.0, 3.0]},
+        # Train closed-loop: if this is also bad, bug; if train good / held-out bad, overfit.
+        "split_train": eval_split("train", tr, write_vid=False),
+        "split_val": eval_split("val", val, write_vid=True),
+        "split_test": eval_split("test", test, write_vid=True) if test else {},
+    }
     (out / "report.json").write_text(json.dumps(report, indent=2))
-    for k in ("learned_reseed", "learned_noreseed", "hsv_kalman"):
-        r = report[k]
-        print(f"{k:17s} pos pre-lift RMSE {r['pos_mm_pre'].get('rmse', float('nan')):6.2f} mm "
-              f"median {r['pos_mm_pre'].get('median', float('nan')):6.2f} | vel pre-lift RMSE "
-              f"{r['vel_cms_pre'].get('rmse', float('nan')):6.2f} cm/s")
+
+    def _print_split(label: str, block: dict) -> None:
+        if not block:
+            return
+        ol = block.get("open_loop_px_pre", {})
+        print(f"\n=== {label} (pre-grasp) ===")
+        print(f"  open-loop px     RMSE {ol.get('rmse', float('nan')):6.2f}  median {ol.get('median', float('nan')):6.2f}")
+        for k in ("learned_reseed", "learned_noreseed", "hsv_kalman", "hsv_cv"):
+            if k not in block:
+                continue
+            r = block[k]
+            print(f"  {k:17s} pos RMSE {r['pos_mm_pre'].get('rmse', float('nan')):6.2f} mm "
+                  f"median {r['pos_mm_pre'].get('median', float('nan')):6.2f} | vel RMSE "
+                  f"{r['vel_cms_pre'].get('rmse', float('nan')):6.2f} cm/s")
+
+    _print_split("TRAIN", report["split_train"])
+    _print_split("VAL", report["split_val"])
+    _print_split("TEST", report["split_test"])
     print("wrote", out / "report.json")
 
 

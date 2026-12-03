@@ -58,7 +58,7 @@ ORACLE_NAMES = [
 # Two cameras: a fixed front one and one on the wrist. Same size as collected.
 IMG_H = 360
 IMG_W = 480
-DEFAULT_FPS = 25
+DEFAULT_FPS = 30  # = 1/dt of sim/cfg/collect.yaml; Δ ticks and forecast steps use 1/fps
 
 
 def make_features(*, include_aux: bool = True) -> dict:

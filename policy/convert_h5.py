@@ -200,6 +200,11 @@ def convert_episodes(
             # Shape checks: catch a wrong layout now, not after hours of training.
             assert f["conditioning"].shape == (T, CONDITIONING_DIM)
             assert f["oracle_state"].shape == (T, ORACLE_DIM)
+            if "timestamp" in f and T > 1:
+                # Training uses dt = 1/fps for Δ ticks and forecasts; a wrong fps silently skews both.
+                step = float(np.median(np.diff(f["timestamp"][:])))
+                if abs(step * fps - 1.0) > 1e-3:
+                    raise ValueError(f"{h5_path.name}: frames are {step:.5f} s apart but fps={fps}")
             for t in range(T):
                 state = pack_proprio(f["ee_pos"][t], f["ee_quat"][t], float(f["gripper"][t]))
                 # Action = the pose the expert commanded at this frame.

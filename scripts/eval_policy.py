@@ -747,6 +747,7 @@ def run_episode_policy(
     meta["anchor_at_run"] = anchor_rel
     meta["velocity_ff"] = bool(velocity_ff)
     log["v_ff"] = []
+    log["d_k"], log["anchor"] = [], []  # anchored slots only (NaN on held slots)
     plan: deque = deque()  # buffer off: actions in play order
     steps_since_plan = n_exec  # buffer on: replan on the first step, then every n_exec steps
     obs_hist: deque = deque(maxlen=lat_steps + 1)  # oldest = obs L seconds ago
@@ -914,7 +915,14 @@ def run_episode_policy(
 
             ref_anchor = filt_state if filt_state is not None else oracle_now
             act_np = np.asarray(act_np, dtype=np.float64).reshape(-1).copy()
-            act_np[0:3] += anchor_at(ref_anchor, now_t, p_hat_z=sanity.get("p_hat_z"))
+            anchor_k = anchor_at(ref_anchor, now_t, p_hat_z=sanity.get("p_hat_z"))
+            log["d_k"].append(act_np[0:3].copy())
+            log["anchor"].append(anchor_k.copy())
+            act_np[0:3] += anchor_k
+        elif anchor_rel:
+            # Held slot: no new d_k, the old anchored target stays.
+            log["d_k"].append(np.full(3, np.nan))
+            log["anchor"].append(np.full(3, np.nan))
         last_act = np.asarray(act_np, dtype=np.float64).reshape(-1)
         pos, quat, grip = action_to_ee(last_act)
 
