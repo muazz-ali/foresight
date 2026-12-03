@@ -88,3 +88,23 @@ def test_clear_resets_frame_time():
     b.push_chunk(chunk(1), t0=0.0, dt=0.1, obs_t=5.0)
     b.clear()
     assert b.push_chunk(chunk(1), t0=0.0, dt=0.1, obs_t=0.0)
+
+
+def test_anchored_plan_slots_follow_delta_est_and_buffer_absorbs_gap():
+    """Plan built for Δ_est = 2h arrives after the true Δ = 4h: slot 2 is due, not slot 0."""
+    from control import plan_slot0_time
+
+    h = 1.0 / 30.0
+    t_obs, d_est, d_true = 0.0, 2 * h, 4 * h
+    acts = np.arange(10.0).reshape(10, 1)  # value = slot index
+    b = ActionBuffer(max_age=1.0)
+    now = t_obs + d_true
+    b.push_chunk(acts, t0=plan_slot0_time(t_obs, d_est, True), dt=h, now=now - 1e-6)
+    assert b.pop_due(now + 1e-6).tolist() == [2.0]
+
+
+def test_unanchored_plan_starts_at_obs_time():
+    from control import plan_slot0_time
+
+    assert plan_slot0_time(1.0, 0.2, False) == 1.0
+    assert plan_slot0_time(1.0, 0.2, True) == pytest.approx(1.2)

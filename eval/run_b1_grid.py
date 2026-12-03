@@ -182,6 +182,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output_dir", default=str(FORESIGHT_ROOT / "data" / "eval" / "B1_grid_v1"))
     p.add_argument("-c", "--sim_cfg_file", default=str(DEFAULT_CFG))
     p.add_argument("--role", choices=("unseen", "seen", "all", "host"), default="all")
+    p.add_argument(
+        "--c30-waiver",
+        default=None,
+        help="Written reason to waive ONLY the C30 median |Δv| ≤ 0.7 cm/s check "
+        "(recorded in c30_prechek.json; all other C30 checks still gate).",
+    )
     p.add_argument("--phase", default="full",
                    help="freeze|c30|delay-check|neg-control|smoke|full|sensitivity|report|all")
     p.add_argument("--n", type=int, default=80, help="episodes per cell (smoke uses 4)")
@@ -606,6 +612,15 @@ def _run_isaac_phases(args: argparse.Namespace, out: Path, log: logging.Logger) 
             "pass": bool(all(checks.values())),
             "rows": rows,
         }
+        # Explicit waiver (DESIGN_V3 / GATES.md): only the median |Δv| bar may be
+        # waived, with a written reason, and the waiver is stored in the report.
+        waiver = getattr(args, "c30_waiver", None)
+        failed_now = [k for k, v in checks.items() if not v]
+        if waiver and failed_now == ["dv_close_median_le_0p7"]:
+            report["waived"] = failed_now
+            report["waiver_reason"] = str(waiver)
+            report["pass"] = True
+            log.warning("C30 median |Δv| %.3f cm/s > 0.7 WAIVED: %s", med, waiver)
         (out / "c30_prechek.json").write_text(json.dumps(report, indent=2) + "\n")
         log.info("C30 pre-check %d/%d ok, |Δv| close med %.2f p95 %.2f cm/s, xy med %.2f mm → %s",
                  n_ok, len(rows), med, p95, xy_med, report["pass"])

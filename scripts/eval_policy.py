@@ -198,7 +198,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--delta-est-jitter",
         type=float,
         default=0.0,
-        help="Gaussian std (s) on Δ_est each replan. 0 = none. Task 16.",
+        help="Gaussian std (s) on Δ_est, redrawn every step (the replan step's value is used). 0 = none. Task 16.",
     )
     p.add_argument(
         "--forecast-rel",
@@ -812,6 +812,10 @@ def run_episode_policy(
     # Arm targets actually sent (time, 8-D). Proprio rolls forward from these
     # when the checkpoint was trained with label_shift (foresight_policy.json).
     label_shift = bool(frames.get("label_shift", False))
+    if label_shift and claim_delay is None:
+        # Without claim timing Δ_est would fall back to the yaml look-ahead while no
+        # delay is applied, so the roll-forward would use the wrong Δ.
+        raise ValueError("label_shift checkpoint: run eval with --claim-timing on")
     sent_t: list[float] = []
     sent_a: list[np.ndarray] = []
     ee0, q0 = scene.get_ee_pose()
@@ -965,12 +969,11 @@ def run_episode_policy(
                 # episode start) so already-past slots drop. Claim pack/proprio still
                 # use the stamped capture t_obs + Δ_est above.
                 t_obs_buf = now_k - lat_steps * dt
-                if anchor_rel:
-                    # Motions land on true applied Δ; pack already used Δ_est.
-                    lead = float(d_applied if claim_delay is not None else d_est)
-                else:
-                    lead = 0.0
-                t_slot0 = float(t_obs_buf) + lead
+                # Slot times follow the plan's own Δ_est; the true delay only picks
+                # which slot is due now (the buffer absorbs Δ − Δ_est).
+                from control import plan_slot0_time
+
+                t_slot0 = plan_slot0_time(t_obs_buf, d_est, anchor_rel)
                 action_buf.push_chunk(
                     chunk, t0=t_slot0, dt=dt, now=now_k - 1e-6, obs_t=float(t_obs_buf)
                 )
@@ -1891,6 +1894,10 @@ def main() -> None:
 
     if args.cond_source == "filter" and bool(args.zero_conditioning):
         raise SystemExit("Choose only one of --zero-conditioning / --cond-source filter")
+    if (args.delta_est_bias or args.delta_est_jitter) and args.action_buffer != "on":
+        # Only the timestamped buffer can absorb Δ − Δ_est; the plain queue plays
+        # slot 0 regardless, so the Task 16 check would measure the wrong thing.
+        raise SystemExit("--delta-est-bias/--delta-est-jitter need --action-buffer on")
 
     # Cameras must be on or the images are black.
     args.enable_cameras = True

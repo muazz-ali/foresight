@@ -5,7 +5,15 @@ from __future__ import annotations
 import numpy as np
 
 from policy.features import default_language, object_key
-from sim.mode2_layout import CUBE_COLORS, HOUSEHOLD, MODE2_CATEGORIES, randomize
+from sim.mode2_layout import (
+    CUBE_COLORS,
+    HOUSEHOLD,
+    LOW_FRUIT,
+    MODE2_CATEGORIES,
+    family,
+    pick_heading,
+    randomize,
+)
 
 
 def test_mode2_layout_places_two_random():
@@ -40,10 +48,10 @@ def test_mode2_layout_must_include_forced_target():
         spawn_pad=0.03,
         container_xy=np.array([0.35, 0.42]),
         n_on_table=2,
-        must_include="beer",
+        must_include="lemon",
     )
-    assert "beer" in out["on_table"]
-    assert out["target_color"] == "beer"
+    assert "lemon" in out["on_table"]
+    assert out["target_color"] == "lemon"
     assert len(out["on_table"]) == 2
 
 
@@ -80,3 +88,41 @@ def test_mode2_language_keys():
     assert "yellow" in cube.lower()
     assert set(HOUSEHOLD) | set(CUBE_COLORS) == set(MODE2_CATEGORIES)
     assert "can" not in HOUSEHOLD and "cup" not in HOUSEHOLD
+    assert "beer" not in MODE2_CATEGORIES and "bottle" not in MODE2_CATEGORIES
+    assert set(LOW_FRUIT) == {"egg", "kiwi", "lemon", "lime", "onion"}
+
+
+BOUNDS = ((0.35, 0.85), (-0.30, 0.30))
+
+
+def test_look_alike_distractors_share_the_target_family():
+    for seed in range(40):
+        out = randomize(seed=seed, xy_bounds=BOUNDS, table_z=0.0, half_heights=0.03,
+                        spawn_pad=0.03, container_xy=None, n_on_table=3, look_alike=True,
+                        min_separation_m=0.10)
+        fam = family(out["target_color"])
+        assert all(family(c) == fam for c in out["on_table"])
+        assert out["target_color"] == out["on_table"][0]
+
+
+def test_pick_heading_keeps_path_on_table_and_clear_of_distractors():
+    rng = np.random.default_rng(0)
+    start = np.array([0.60, 0.0])
+    obs = [np.array([0.60, 0.15])]
+    for _ in range(50):
+        u = pick_heading(rng, start_xy=start, speed=0.2, horizon_s=1.0, xy_bounds=BOUNDS,
+                         obstacles_xy=obs, clearance_m=0.10)
+        assert u is not None and abs(np.linalg.norm(u) - 1.0) < 1e-9
+        path = start + u * 0.2 * np.linspace(0, 1.0, 50)[:, None]
+        assert np.all(path[:, 0] >= 0.38 - 1e-9) and np.all(path[:, 0] <= 0.82 + 1e-9)
+        assert np.all(path[:, 1] >= -0.27 - 1e-9) and np.all(path[:, 1] <= 0.27 + 1e-9)
+        assert np.min(np.linalg.norm(path - obs[0], axis=1)) >= 0.10 - 1e-3
+
+
+def test_pick_heading_zero_speed_and_impossible_path():
+    rng = np.random.default_rng(1)
+    assert np.all(pick_heading(rng, start_xy=[0.6, 0.0], speed=0.0, horizon_s=1.0,
+                               xy_bounds=BOUNDS) == 0.0)
+    # 30 cm/s for 3 s = 90 cm: longer than the 44 x 54 cm usable band in any direction.
+    assert pick_heading(rng, start_xy=[0.6, 0.0], speed=0.3, horizon_s=3.0,
+                        xy_bounds=BOUNDS) is None

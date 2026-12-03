@@ -34,7 +34,7 @@ $PY -c "
 import sys
 from pathlib import Path
 ROOT=Path('$ROOT'); sys.path.insert(0,str(ROOT))
-from scripts.run_b1_grid import freeze_config, DEFAULT_CFG
+from eval.run_b1_grid import freeze_config, DEFAULT_CFG
 freeze_config(Path('$OUT'), DEFAULT_CFG)
 print('froze', '$OUT')
 "

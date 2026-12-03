@@ -6,17 +6,24 @@ Start with items 1–3 as one code change; item 4 in parallel.
 
 ## P0: before the dataset collection
 
-- [ ] 1. Commit the server-side fixes: fps 30, timestamp guard, d_k/anchor logging, tests,
+- [x] 1. Commit the server-side fixes: fps 30, timestamp guard, d_k/anchor logging, tests,
   M1 script changes (explicit splits, pre-grasp cut).
-- [ ] 2. Timing of the inputs: one capture time t_c for everything the network reads;
+- [x] 2. Timing of the inputs: one capture time t_c for everything the network reads;
   Δ_est is the input, not the true Δ; robot state rolled forward from the arm targets
   actually sent.
-- [ ] 3. Motion model: constant velocity, ≥ 10-frame history, no acceleration from frames.
+- [x] 3. Motion model: constant velocity, ≥ 10-frame history, no acceleration from frames
+  (`perception/cv_window.py`, `tests/test_cv_window.py`).
 - [ ] 4. Mode 2 scene: one moving target (0–30 cm/s), still look-alike distractors, cubes +
-  5 low fruit; drop beer and bottle.
-- [ ] 5. VLA pointing output (box/point for the named object), recorded and trained as a label.
+  5 low fruit; drop beer and bottle. **Code done** (`sim/mode2_layout.py`, `sim/scene.py`,
+  `sim/mode2_cfg.yaml`, `scripts/run_mode2.py --speeds`); **needs the Isaac smoke** in GATES §1.
+- [ ] 5. VLA pointing output. **Label done:** `point_box` logged in collect →
+  `observation.pointing` in convert (`PinholeCamera.project_box`). **Left:** the pointing
+  head on SmolVLA (verify the LeRobot API on the server first, per AGENTS.md).
 - [ ] 6. Re-lock the expert (`expert-lock-v2`) on the final sim code; C30 waiver in `LOCK.txt`.
-- [ ] 7. Commit the gate table (cells, n per cell, thresholds) before any claim eval.
+  **Prepared:** procedure + `--c30-waiver` flag in GATES §1; launcher imports fixed.
+  **Left:** the Isaac run.
+- [ ] 7. Commit the gate table before any claim eval. **Drafted:** [`GATES.md`](GATES.md);
+  **left:** a human confirms every PROPOSED row.
 
 ## P1: finish the M1 gate on seen objects
 

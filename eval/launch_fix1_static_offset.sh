@@ -21,7 +21,7 @@ $PY -c "
 import sys
 from pathlib import Path
 sys.path.insert(0, '$ROOT')
-from scripts.fix1_static_offset import analyze, write_report
+from eval.fix1_static_offset import analyze, write_report
 out = Path('$OUT')
 fit = analyze(out)
 write_report(out, fit)

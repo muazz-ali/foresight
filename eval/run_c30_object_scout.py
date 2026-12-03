@@ -27,7 +27,7 @@ import numpy as np
 FORESIGHT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FORESIGHT_ROOT))
 
-from scripts.run_b1_grid import DEFAULT_CFG, freeze_config, is_seen, load_frozen  # noqa: E402
+from eval.run_b1_grid import DEFAULT_CFG, freeze_config, is_seen, load_frozen  # noqa: E402
 
 CELLS = (
     ("C30", 30, 0),

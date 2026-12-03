@@ -177,8 +177,13 @@ def convert_episodes(
     if not pairs:
         raise RuntimeError("No convertible episodes found")
 
+    # Pointing label rides along when the H5s carry it (all-or-none, checked below).
+    import h5py as _h5
+
+    with _h5.File(pairs[0][0], "r") as f0:
+        include_pointing = "point_box" in f0
     # include_aux=True keeps the side data (4 object numbers + oracle pose).
-    features = make_features(include_aux=True)
+    features = make_features(include_aux=True, include_pointing=include_pointing)
     ds = LeRobotDataset.create(
         repo_id=repo_id,
         fps=int(fps),
@@ -200,6 +205,10 @@ def convert_episodes(
             # Shape checks: catch a wrong layout now, not after hours of training.
             assert f["conditioning"].shape == (T, CONDITIONING_DIM)
             assert f["oracle_state"].shape == (T, ORACLE_DIM)
+            if ("point_box" in f) != include_pointing:
+                raise ValueError(f"{h5_path.name}: point_box present in some episodes but not others")
+            if include_pointing:
+                assert f["point_box"].shape == (T, 4)
             if "timestamp" in f and T > 1:
                 # Training uses dt = 1/fps for Δ ticks and forecasts; a wrong fps silently skews both.
                 step = float(np.median(np.diff(f["timestamp"][:])))
@@ -219,6 +228,11 @@ def convert_episodes(
                     # Side data, not glued to state yet (see transforms.py).
                     "observation.conditioning": np.asarray(f["conditioning"][t], dtype=np.float32),
                     "observation.oracle_state": np.asarray(f["oracle_state"][t], dtype=np.float32),
+                    **(
+                        {"observation.pointing": np.asarray(f["point_box"][t], dtype=np.float32)}
+                        if include_pointing
+                        else {}
+                    ),
                     "observation.images.static_cam": _as_uint8_rgb(f["static_cam_rgb"][t]),
                     "observation.images.wrist_cam": _as_uint8_rgb(f["wrist_cam_rgb"][t]),
                 }

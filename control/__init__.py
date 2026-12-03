@@ -1,6 +1,6 @@
 """Timing stack: timestamped action buffer + delay injection + reflex close."""
 
-from control.buffer import ActionBuffer
+from control.buffer import ActionBuffer, plan_slot0_time
 from control.close_guard import (
     CloseSpeedCheck,
     PredictiveCloseCheck,
@@ -26,6 +26,7 @@ __all__ = [
     "match_hand_xy_to_object",
     "max_speed_diff_m_s",
     "overwrite_batch_proprio",
+    "plan_slot0_time",
     "overlay_reflex",
     "predictive_close_check",
     "roll_proprio_from_targets",

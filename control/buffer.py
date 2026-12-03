@@ -11,6 +11,17 @@ from __future__ import annotations
 import numpy as np
 
 
+def plan_slot0_time(t_obs: float, delta_est: float, anchored: bool) -> float:
+    """Time slot 0 of a plan is meant to run.
+
+    An anchored plan (forecast-relative moves) was built for Δ_est: its forecast,
+    roll-forward and labels put slot k at ``t_obs + Δ_est + k·dt``. The true delay
+    only decides which slot is due when the plan arrives; that is how the buffer
+    absorbs Δ − Δ_est. Never use the applied Δ here. Un-anchored plans start at t_obs.
+    """
+    return float(t_obs) + (float(delta_est) if anchored else 0.0)
+
+
 class ActionBuffer:
     def __init__(self, max_age: float = 0.1):
         """max_age: a due action older than this many seconds is too stale; skip it."""

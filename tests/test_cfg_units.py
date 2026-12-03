@@ -70,26 +70,23 @@ def test_collect_yaml_container_xy_randomization():
 
 def test_mode2_yaml_overrides_shared_defaults():
     cfg = load_yaml(FORESIGHT_ROOT / "sim" / "mode2_cfg.yaml")
-    assert cfg["scene"]["mode"] == 2
-    assert cfg["scene"]["object_categories"] == [
-        "beer",
-        "bottle",
-        "cube_blue",
-        "cube_red",
-        "cube_green",
-        "cube_yellow",
+    sc = cfg["scene"]
+    assert sc["mode"] == 2
+    # DESIGN_V3 §7 scope: low fruit + cubes; no beer / bottle.
+    assert sc["object_categories"] == [
+        "egg", "kiwi", "lemon", "lime", "onion",
+        "cube_blue", "cube_red", "cube_green", "cube_yellow",
     ]
-    assert cfg["scene"]["tip_roll_categories"] == ["beer", "bottle"]
-    assert "cube_red" not in cfg["scene"]["tip_roll_categories"]
-    assert cfg["scene"]["long_objects"] == ["beer", "bottle"]
-    assert cfg["scene"]["long_objects_container"] == ["box"]
-    assert cfg["scene"]["mode2_n_on_table"] == 2
-    assert cfg["scene"]["mode2_min_separation_m"] == pytest.approx(0.12)
-    assert cfg["scene"]["mode2_container_clearance_m"] == pytest.approx(0.15)
-    assert cfg["scene"]["z_placed_max_above_container_m"] == pytest.approx(0.12)
+    assert "beer" not in sc["object_categories"] and "bottle" not in sc["object_categories"]
+    assert sc["tip_roll_categories"] == []
+    assert sc["mode2_n_on_table"] == 3
+    assert sc["mode2_look_alike"] is True
+    assert sc["mode2_min_separation_m"] == pytest.approx(0.12)
+    assert sc["mode2_container_clearance_m"] == pytest.approx(0.15)
+    assert sc["mode2_motion_horizon_s"] == pytest.approx(1.5)
+    assert sc["mode2_path_clearance_m"] == pytest.approx(0.10)
     assert cfg["state_machine_params"]["lift_height_m"] == pytest.approx(0.05)
     assert cfg["state_machine_params"]["robot_distance_to_object_m"] == pytest.approx(0.05)
-    assert cfg["state_machine_params"]["release_below_rim_m"] == pytest.approx(-0.02)
     assert cfg["claim_timing"]["delay_enabled"] is True
     assert cfg["claim_height"]["use_object_height_from_depth"] is True
 

@@ -60,6 +60,24 @@ class PinholeCamera:
         # pixel. Pixel v grows downward, but camera y grows upward, so v uses a minus.
         return np.array([self.cx + self.fx * x / -z, self.cy - self.fy * y / -z])
 
+    def project_box(self, centre: np.ndarray, size: np.ndarray) -> np.ndarray:
+        """Pointing label: object centre pixel + half extent of its image box.
+
+        Projects the 8 corners of the axis-aligned box ``centre ± size/2`` (metres)
+        and returns ``[u, v, half_w, half_h]`` in pixels, where (u, v) is the
+        projected centre. This is what the VLA's pointing output is trained on
+        (DESIGN_V3 §3): it seeds the fast tracker's crop and template.
+        """
+        c = np.asarray(centre, dtype=np.float64).reshape(3)
+        h = 0.5 * np.abs(np.asarray(size, dtype=np.float64).reshape(3))
+        corners = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)],
+                           dtype=np.float64) * h + c
+        uv = np.stack([self.project(k) for k in corners])
+        u, v = self.project(c)
+        half_w = 0.5 * float(uv[:, 0].max() - uv[:, 0].min())
+        half_h = 0.5 * float(uv[:, 1].max() - uv[:, 1].min())
+        return np.array([u, v, half_w, half_h], dtype=np.float64)
+
     def lift(self, uv: np.ndarray, plane_z: float) -> np.ndarray:
         """Pixel → world XY where its ray meets the plane ``z = plane_z``.
 

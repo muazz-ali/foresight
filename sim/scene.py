@@ -1353,10 +1353,16 @@ class Phase0Scene:
             v = torch.zeros((1, 6), device=self.robot.device, dtype=torch.float32)
             body.write_root_velocity_to_sim(v)
 
-    def _reset_mode2_episode(self, *, seed: int) -> dict[str, Any]:
-        """Static reset: place 2 random objects, tip listed cats, pick language target."""
+    def _reset_mode2_episode(self, *, seed: int, speed: float = 0.0) -> dict[str, Any]:
+        """Mode 2 reset: place objects, pick the language target, aim its coast.
+
+        The target moves at ``speed`` (m/s) along a straight path that stays on the
+        play band and clear of the still distractors and the bowl for
+        ``mode2_motion_horizon_s``; distractors are pinned. Layouts with no clear
+        path are redrawn (logged as ``layout_redraws``); never silently made static.
+        """
         from sim.house_layout import sit_half_height_m, tip_on_side_static_quat_wxyz
-        from sim.mode2_layout import off_table_stash_xyz
+        from sim.mode2_layout import off_table_stash_xyz, pick_heading
         from sim.mode2_layout import randomize as mode2_randomize
 
         rng = np.random.default_rng(int(seed))
@@ -1383,20 +1389,52 @@ class Phase0Scene:
 
         force = getattr(self, "_mode2_force_target", None)
         force = str(force) if force is not None else None
-        layout = mode2_randomize(
-            seed=int(seed),
-            xy_bounds=self._xy_bounds,
-            table_z=float(self._table_z),
-            half_heights=sit_h,
-            spawn_pad=float(self._spawn_xy_pad),
-            container_xy=None if self.container is None else self._container_pos[:2],
-            colors=tuple(self._categories),
-            n_on_table=int(sc.get("mode2_n_on_table", 2)),
-            must_include=force,
-            min_separation_m=float(sc.get("mode2_min_separation_m", 0.12)),
-            container_clearance_m=float(sc.get("mode2_container_clearance_m", 0.15)),
-            max_tries=int(sc.get("mode2_max_place_tries", 160)),
-        )
+        speed = float(speed)
+        horizon = float(sc.get("mode2_motion_horizon_s", 1.5))
+        ctr_xy = None if self.container is None else self._container_pos[:2]
+        heading = np.zeros(2, dtype=np.float64)
+        layout = None
+        n_redraw = 0
+        for attempt in range(int(sc.get("mode2_max_layout_redraws", 40))):
+            layout = mode2_randomize(
+                seed=int(seed) + 7919 * attempt,
+                xy_bounds=self._xy_bounds,
+                table_z=float(self._table_z),
+                half_heights=sit_h,
+                spawn_pad=float(self._spawn_xy_pad),
+                container_xy=ctr_xy,
+                colors=tuple(self._categories),
+                n_on_table=int(sc.get("mode2_n_on_table", 2)),
+                must_include=force,
+                min_separation_m=float(sc.get("mode2_min_separation_m", 0.12)),
+                container_clearance_m=float(sc.get("mode2_container_clearance_m", 0.15)),
+                max_tries=int(sc.get("mode2_max_place_tries", 160)),
+                look_alike=bool(sc.get("mode2_look_alike", True)),
+            )
+            tgt = str(layout["target_color"])
+            others = [layout["poses"][c][:2] for c in layout["on_table"] if c != tgt]
+            u = pick_heading(
+                rng,
+                start_xy=layout["poses"][tgt][:2],
+                speed=speed,
+                horizon_s=horizon,
+                xy_bounds=self._xy_bounds,
+                obstacles_xy=others,
+                clearance_m=float(sc.get("mode2_path_clearance_m", 0.10)),
+                container_xy=ctr_xy,
+                container_clearance_m=float(sc.get("mode2_container_clearance_m", 0.15)),
+                edge_pad_m=float(self._spawn_xy_pad),
+            )
+            if u is not None:
+                heading = u
+                break
+            n_redraw += 1
+        else:
+            raise RuntimeError(
+                f"Mode 2: no clear {horizon:.2f} s path at {speed:.2f} m/s after "
+                f"{n_redraw} layouts (seed={seed}); lower mode2_motion_horizon_s or speed"
+            )
+        lin_vel = np.array([heading[0] * speed, heading[1] * speed, 0.0], dtype=np.float64)
         target = str(layout["target_color"])
         poses: dict[str, np.ndarray] = {
             k: v.copy() for k, v in layout["poses"].items()
@@ -1480,9 +1518,10 @@ class Phase0Scene:
             for k in range(self.n_substeps):
                 self._physics_substep(last=(k == self.n_substeps - 1))
 
-        self._obj_velocity = np.zeros(3, dtype=np.float64)
-        self._obj_speed_cmd = np.zeros(3, dtype=np.float64)
-        self._obj_vel_obs = np.zeros(3, dtype=np.float64)
+        # Arm the coast from the commanded spawn, as the throw does (0 = still).
+        self._obj_velocity = lin_vel.copy()
+        self._obj_speed_cmd = lin_vel.copy()
+        self._obj_vel_obs = lin_vel.copy()
         if not self._weld:
             self._coast_pos = root_tgt.copy()
             self._write_object_pose(root_tgt, target_quat, np.zeros(3))
@@ -1547,11 +1586,13 @@ class Phase0Scene:
             "carry_pose": self.get_carry_pose().tolist(),
             "drop_target": self.get_drop_target().tolist(),
             "asset_seed": int(self._asset_seed),
-            "speed_m_s": 0.0,
+            "speed_m_s": float(speed),
             "seed": int(seed),
             "tags": [target],
             "init_pos": self._mode2_poses[target].tolist(),
-            "init_vel": [0.0, 0.0, 0.0],
+            "init_vel": lin_vel.tolist(),
+            "motion_horizon_s": float(horizon),
+            "layout_redraws": int(n_redraw),
             "spawn_redraws": 0,
             "ride_j7_margin_rad": None,
             "init_quat_wxyz": target_quat.tolist(),
@@ -1566,10 +1607,11 @@ class Phase0Scene:
 
         ``seed`` makes the layout repeatable. ``speed`` (m/s) is the object's constant
         speed for this episode. Returns a meta dict to save with the log.
-        Mode 2 ignores ``speed`` (always static) and places all objects.
+        Mode 2: the language target coasts at ``speed`` on a clear straight path;
+        distractors stay still.
         """
         if self._mode == 2:
-            return self._reset_mode2_episode(seed=int(seed))
+            return self._reset_mode2_episode(seed=int(seed), speed=float(speed))
 
         rng = np.random.default_rng(int(seed))
 

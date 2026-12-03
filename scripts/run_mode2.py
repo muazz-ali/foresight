@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Foresight Mode 2 — static household objects + cubes + language (no throw).
+"""Foresight Mode 2 — one moving language target + still look-alike distractors.
 
-Each episode puts 2 random objects on the table (rest parked). Beer / bottle
-sit on their side; cubes stay upright. Language names the grasp target.
-Speed is always 0. Claim throw path stays on ``scripts/run_phase0.py``.
+Each episode puts ``mode2_n_on_table`` objects (cubes + low fruit) on the table;
+the target coasts on a clear straight path at the episode speed, distractors
+stay still. Language names the target. Throw path stays on ``scripts/run_phase0.py``.
 
   conda activate dynamicVLA_isaac
-  python scripts/run_mode2.py -n 5 --seed 41 --headless --enable_cameras
+  python scripts/run_mode2.py -n 8 --seed 41 --speeds 0 0.1 0.2 0.3 --headless --enable_cameras
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ sys.path.insert(0, str(FORESIGHT_ROOT))
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """CLI for Mode 2 smoke / collect (no speed grid)."""
+    """CLI for Mode 2 smoke / collect (moving target, still distractors)."""
     p = argparse.ArgumentParser(
         description="Foresight Mode 2 static household objects + language"
     )
@@ -45,6 +45,14 @@ def _build_parser() -> argparse.ArgumentParser:
             "Pin the grasp target category each episode (e.g. beer, cube_red). "
             "All listed Mode-2 objects still spawn; language names this one."
         ),
+    )
+    p.add_argument(
+        "--speeds",
+        type=float,
+        nargs="+",
+        default=[0.0],
+        help="Target speeds (m/s), cycled over episodes, e.g. 0 0.1 0.2 0.3. "
+        "Distractors stay still.",
     )
     p.add_argument("--save", action="store_true", default=True)
     p.add_argument("--no-save", action="store_false", dest="save")
@@ -99,10 +107,11 @@ def run(args, scene, sm) -> dict:
     attempts = successes = 0
     t0 = time.time()
     log = logging.getLogger()
-    log_section(log, "Mode 2  (static objects + language)")
+    log_section(log, "Mode 2  (moving target + still distractors + language)")
 
     while attempts < n:
         seed = seed0 + attempts
+        speed = float(args.speeds[attempts % len(args.speeds)])
         log_blank(log)
         log_event(log, f"--- Episode {attempts + 1} of {n}  (seed {seed}) ---")
         episode = None
@@ -114,7 +123,7 @@ def run(args, scene, sm) -> dict:
                 scene,
                 sm,
                 seed=seed,
-                speed=0.0,
+                speed=speed,
                 save_images=bool(args.save_images or args.debug),
                 delta=(
                     float(args.delta)
@@ -165,7 +174,7 @@ def run(args, scene, sm) -> dict:
 
         record = {
             "mode": 2,
-            "speed_m_s": 0.0,
+            "speed_m_s": speed,
             "seed": seed,
             "attempt": attempts,
             "success": success,
@@ -188,7 +197,7 @@ def run(args, scene, sm) -> dict:
             ep_name = f"m2_{meta.get('category', 'cube')}_{seed}_{uuid.uuid4().hex[:4]}"
             payload = {
                 "seed": seed,
-                "speed_m_s": 0.0,
+                "speed_m_s": speed,
                 "robot": "franka",
                 "success": success,
                 "failure": failure,
@@ -202,7 +211,7 @@ def run(args, scene, sm) -> dict:
                 out_dir / f"{ep_name}.h5",
                 episode,
                 extra={
-                    "speed_m_s": np.asarray([0.0], dtype=np.float32),
+                    "speed_m_s": np.asarray([speed], dtype=np.float32),
                     "seed": np.asarray([int(seed)], dtype=np.int64),
                     "success": np.asarray([int(bool(success))], dtype=np.int8),
                 },
@@ -269,7 +278,7 @@ def main() -> None:
     from sim.state_machine_logs import log_event, log_section
 
     log = logging.getLogger()
-    log_section(log, "Mode 2  (static objects + language)")
+    log_section(log, "Mode 2  (moving target + still distractors + language)")
     log_event(log, f"Log file: {log_path}")
     log_event(log, f"Cfg: {args.sim_cfg_file}")
 

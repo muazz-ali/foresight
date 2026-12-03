@@ -61,7 +61,10 @@ IMG_W = 480
 DEFAULT_FPS = 30  # = 1/dt of sim/cfg/collect.yaml; Δ ticks and forecast steps use 1/fps
 
 
-def make_features(*, include_aux: bool = True) -> dict:
+POINTING_NAMES = ["u_px", "v_px", "half_w_px", "half_h_px"]  # static_cam target box
+
+
+def make_features(*, include_aux: bool = True, include_pointing: bool = False) -> dict:
     """LeRobot feature dict. Aux = conditioning + oracle_state (for train-time aug).
 
     Plain words: state here is only the 8 robot numbers. The 4 object numbers
@@ -101,6 +104,13 @@ def make_features(*, include_aux: bool = True) -> dict:
             "dtype": "float32",
             "shape": (ORACLE_DIM,),
             "names": ORACLE_NAMES,
+        }
+    if include_pointing:
+        # VLA pointing label (DESIGN_V3 §3): target centre + half box in static_cam px.
+        features["observation.pointing"] = {
+            "dtype": "float32",
+            "shape": (len(POINTING_NAMES),),
+            "names": POINTING_NAMES,
         }
     return features
 

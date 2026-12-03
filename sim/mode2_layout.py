@@ -16,11 +16,15 @@ CUBE_COLORS: tuple[str, ...] = (
     "cube_green",
     "cube_yellow",
 )
-HOUSEHOLD: tuple[str, ...] = (
-    "beer",
-    "bottle",
-)
-MODE2_CATEGORIES: tuple[str, ...] = HOUSEHOLD + CUBE_COLORS
+# Claim scope (DESIGN_V3 §7): low fruit only; tall / tip-prone beer and bottle are out.
+LOW_FRUIT: tuple[str, ...] = ("egg", "kiwi", "lemon", "lime", "onion")
+HOUSEHOLD: tuple[str, ...] = LOW_FRUIT  # back-compat name
+MODE2_CATEGORIES: tuple[str, ...] = LOW_FRUIT + CUBE_COLORS
+
+
+def family(category: str) -> str:
+    """Look-alike family: all cubes look alike; all low fruit look alike."""
+    return "cube" if str(category).startswith("cube_") else "fruit"
 
 
 def randomize(
@@ -37,6 +41,7 @@ def randomize(
     min_separation_m: float = 0.12,
     container_clearance_m: float = 0.15,
     max_tries: int = 160,
+    look_alike: bool = False,
 ) -> dict[str, Any]:
     """Pick ``n_on_table`` categories, place them, choose one language target.
 
@@ -63,17 +68,29 @@ def randomize(
         if must not in pool:
             raise KeyError(f"must_include {must!r} not in Mode-2 pool {pool}")
         chosen.append(must)
-    rest = [c for c in pool if c not in chosen]
-    rng.shuffle(rest)
+    if look_alike:
+        # Target first, then distractors from the same family (cube ↔ cube,
+        # fruit ↔ fruit) so only language + vision can tell them apart.
+        if not chosen:
+            chosen.append(str(pool[int(rng.integers(len(pool)))]))
+        same = [c for c in pool if c not in chosen and family(c) == family(chosen[0])]
+        other = [c for c in pool if c not in chosen and family(c) != family(chosen[0])]
+        rng.shuffle(same)
+        rng.shuffle(other)
+        rest = other + same  # pop() takes same-family first
+    else:
+        rest = [c for c in pool if c not in chosen]
+        rng.shuffle(rest)
     while len(chosen) < n_want and rest:
         chosen.append(rest.pop())
     cols = tuple(chosen)
 
     # Target is one of the objects actually on the table.
-    target = str(cols[int(rng.integers(len(cols)))])
-    if must_include is not None:
-        # Smoke: always grasp the forced mesh; distractor is the other one.
-        target = str(must_include)
+    if look_alike or must_include is not None:
+        # Forced / look-alike: the first chosen object is the target.
+        target = str(cols[0])
+    else:
+        target = str(cols[int(rng.integers(len(cols)))])
 
     if isinstance(half_heights, Mapping):
         hh_map = {str(k): float(v) for k, v in half_heights.items()}
@@ -145,3 +162,47 @@ def off_table_stash_xyz(
         [-2.0, 0.2 * float(category_index), float(table_z) - 1.0],
         dtype=np.float64,
     )
+
+
+def pick_heading(
+    rng: np.random.Generator,
+    *,
+    start_xy: np.ndarray,
+    speed: float,
+    horizon_s: float,
+    xy_bounds: tuple[tuple[float, float], tuple[float, float]],
+    obstacles_xy: list[np.ndarray] | tuple[np.ndarray, ...] = (),
+    clearance_m: float = 0.10,
+    container_xy: np.ndarray | None = None,
+    container_clearance_m: float = 0.15,
+    edge_pad_m: float = 0.03,
+    tries: int = 64,
+    n_check: int = 20,
+) -> np.ndarray | None:
+    """Unit XY heading for the moving target, or None if no clear path exists.
+
+    The straight path ``start + heading·speed·τ`` for τ in [0, horizon_s] must stay
+    inside the play band (minus ``edge_pad_m``), at least ``clearance_m`` from every
+    still distractor, and ``container_clearance_m`` from the bowl. Speed 0 → zeros.
+    """
+    if float(speed) <= 0.0:
+        return np.zeros(2, dtype=np.float64)
+    p0 = np.asarray(start_xy, dtype=np.float64).reshape(-1)[:2]
+    (xmin, xmax), (ymin, ymax) = xy_bounds
+    lo = np.array([xmin, ymin], dtype=np.float64) + float(edge_pad_m)
+    hi = np.array([xmax, ymax], dtype=np.float64) - float(edge_pad_m)
+    obs = [np.asarray(o, dtype=np.float64).reshape(-1)[:2] for o in obstacles_xy]
+    ctr = None if container_xy is None else np.asarray(container_xy, dtype=np.float64).reshape(-1)[:2]
+    taus = np.linspace(0.0, float(horizon_s), int(n_check))
+    for _ in range(int(tries)):
+        ang = float(rng.uniform(0.0, 2.0 * np.pi))
+        u = np.array([np.cos(ang), np.sin(ang)], dtype=np.float64)
+        path = p0[None, :] + u[None, :] * float(speed) * taus[:, None]
+        if np.any(path < lo) or np.any(path > hi):
+            continue
+        if any(np.min(np.linalg.norm(path - o, axis=1)) < float(clearance_m) for o in obs):
+            continue
+        if ctr is not None and np.min(np.linalg.norm(path - ctr, axis=1)) < float(container_clearance_m):
+            continue
+        return u
+    return None

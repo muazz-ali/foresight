@@ -323,7 +323,17 @@ def run_episode(
         "aim_branch": [],
         # Expert's object-now p + v·Δ_meas (NaN on non-chase ticks).
         "p_now": [],
+        # VLA pointing label: [u, v, half_w, half_h] px of the target in static_cam.
+        "point_box": [],
     }
+    # Pointing label camera: same pinhole model G2a uses (static_camera in cfg).
+    static_cam_model = None
+    _size = getattr(scene, "_object_size", None)  # set by reset_episode (target mesh extents)
+    point_size = np.full(3, np.nan) if _size is None else np.asarray(_size, dtype=np.float64).reshape(3)
+    if isinstance(getattr(scene, "cfg", None), dict) and "static_camera" in scene.cfg:
+        from perception.camera import PinholeCamera
+
+        static_cam_model = PinholeCamera.from_cfg(scene.cfg)
     if save_images:
         log["static_cam_rgb"] = []
         log["wrist_cam_rgb"] = []
@@ -647,6 +657,11 @@ def run_episode(
         log["action_quat"].append(planned.quat_wxyz.copy())
         log["gripper"].append(planned.gripper_open)
         log["oracle_state"].append(state2.to_flat())
+        log["point_box"].append(
+            static_cam_model.project_box(state2.position, point_size)
+            if static_cam_model is not None
+            else np.full(4, np.nan)
+        )
         log["conditioning"].append(cond)
         log["timestamp"].append(state2.timestamp)
         log["capture_t0"].append(t0_log)

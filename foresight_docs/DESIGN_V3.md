@@ -1,7 +1,7 @@
 # Foresight design v3 (current contract)
 
 Status: adopted 2026-12-03. Supersedes the "external token p̂ = p + v·Δ" design in
-`foresight_plan.md` where they disagree. Task order: [`TASKS.md`](TASKS.md).
+`foresight_plan.md` where they disagree. Task order: [`TASKS.md`](TASKS.md). Gates: [`GATES.md`](GATES.md).
 
 ## 1. Claim
 
