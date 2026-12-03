@@ -10,6 +10,7 @@ from control.close_guard import (
     predictive_close_check,
 )
 from control.delay_injection import DelayInjection, DelaySample
+from control.proprio_roll import overwrite_batch_proprio, roll_proprio_from_targets
 from control.reflex_overlay import overlay_reflex
 from control.reflex import ReflexClose, ReflexOut
 
@@ -24,6 +25,8 @@ __all__ = [
     "close_speed_check",
     "match_hand_xy_to_object",
     "max_speed_diff_m_s",
+    "overwrite_batch_proprio",
     "overlay_reflex",
     "predictive_close_check",
+    "roll_proprio_from_targets",
 ]

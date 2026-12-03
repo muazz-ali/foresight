@@ -48,7 +48,8 @@ def test_slice_starts_at_shift_and_token_uses_same_delta():
     ds, shifts = _ds("abs"), set()
     for i in range(1000):
         it = ds[i]
-        tok = it["observation.state"][8:].numpy().astype(np.float64)
+        st = it["observation.state"].numpy().astype(np.float64)
+        tok = st[8:]
         shift = int(round(_token_delta(tok) / DT))
         shifts.add(shift)
         # Token Δ is a whole tick, and y agrees with x (one Δ for the whole token).
@@ -56,6 +57,8 @@ def test_slice_starts_at_shift_and_token_uses_same_delta():
         np.testing.assert_allclose(tok[1], P[1] + V[1] * shift * DT, atol=1e-5)
         assert it["action"].shape == (CHUNK, 8)
         np.testing.assert_allclose(it["action"].numpy(), ACT[shift: shift + CHUNK], atol=1e-6)
+        # Proprio = commanded arm target at t+Δ (rolled), not the capture-time pose.
+        np.testing.assert_allclose(st[:8], ACT[shift], atol=1e-6)
     assert shifts == set(range(EXTRA + 1))
 
 

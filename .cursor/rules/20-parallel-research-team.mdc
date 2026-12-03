@@ -6,15 +6,16 @@ alwaysApply: true
 # Parallel research team
 
 Agents work like lab colleagues: **one workstream each**, shared frozen interfaces, no stepping on each other.
+Design contract: `foresight_docs/DESIGN_V3.md`. Priority order: `foresight_docs/TASKS.md`.
 
 ## Workstreams (pick exactly one per Task/subagent)
 | Tag | Owns | Must not touch |
 |---|---|---|
-| `sim-scene` | In-repo Isaac scene, **Foresight** state machine, collection (throw / no-bounce for G3) | filter math, policy nets, DynamicVLA SM |
-| `perception` | detector→tracker→Kalman, 3D lift | policy training, reflex |
-| `policy` | SmolVLA/LeRobot conditioning + Δ/noise aug (last sim retrain = G3) | sim PhysX knobs, executor |
-| `control` | timestamped buffer, reflex, safety/coast (same Phase 3 as throw; before last collect) | dataset schemas, training |
-| `eval` | speed sweeps, RMSE, failure taxonomy, gates | production control loops |
+| `sim-scene` | In-repo Isaac scene, **Foresight** expert SM, Mode 2 collection (one mover + still distractors; no beer/bottle) | filter math, policy nets, DynamicVLA SM |
+| `perception` | Fast tracker (learned + HSV fallback), ≥10-frame CV fit, crop/template, confidence | policy training, streamer/IK |
+| `policy` | SmolVLA pointing + relative `d_k`/`g_k`, Δ_est inputs, labels vs `p̂(τ_k)` | sim PhysX knobs, DiffIK loop |
+| `control` | Streamer (drop stale), roll-forward from **sent** targets, re-anchor, DiffIK + `v̂` feed-forward, close timing | dataset schemas, training |
+| `eval` | M1 RMSE/latency, claim grid, failure taxonomy, gate tables | production control loops |
 | `explore` | read-only search / docs | any writes |
 
 ## Parallelism rules
@@ -23,9 +24,10 @@ Agents work like lab colleagues: **one workstream each**, shared frozen interfac
 3. Prefer disjoint paths: `sim/`, `perception/`, `policy/`, `control/`, `eval/`.
 4. Launch independent workstreams in **parallel** (multiple Task calls). Serialize only when they share a file or gate.
 5. Subagent return format: **result / evidence / open questions** — no speculative roadmaps.
+6. Do not start the next TASKS tier because "we'll need it." Finish the current gate evidence first.
 
 ## Parent agent duties
-- Assign workstreams, merge results, run gate checks.
+- Assign workstreams, merge results, run gate checks (M1 then claim).
 - Never let two writers edit the same module concurrently.
 - After merges: one sanity check (shapes/seeds/import) before scaling GPU jobs.
 

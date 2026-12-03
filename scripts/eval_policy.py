@@ -18,7 +18,9 @@ WHAT THE POLICY SEES
   `--zero-conditioning` sets the pack to all zeros. It is the sanity
     check: if the policy really uses the numbers, success should drop a lot.
     It cannot be mixed with `--cond-source filter`.
-  `--claim-timing on` enables DelayInjection (reported Δ for the pack).
+  `--claim-timing on` enables DelayInjection. Network inputs share one capture
+    time t_c; the pack uses Δ_est (reported), never the true applied Δ; robot
+    proprio is rolled forward from arm targets actually sent to t_c + Δ_est.
   `--forecast-rel on` decodes actions as offsets from the object forecast.
 
 WHAT SUCCESS LOOKS LIKE (see foresight_plan.md for the real gate text)
@@ -459,7 +461,7 @@ def build_obs_batch(
     # choose_pack decides the 4 numbers: sim truth (oracle), camera filter,
     # or all zeros (--zero-conditioning). The images and hand state do not change
     # in the zero path; only these 4 numbers are wiped.
-    # Claim 5-D: p̂z from latched grasp height; optional per-step reported Δ.
+    # Claim 5-D: p̂z from latched grasp height; pack lead = Δ_est (reported), never true Δ.
     p_hat_z = sanity.get("p_hat_z")
     pack_delta = sanity.get("_pack_delta")
     if pack_delta is None:
@@ -792,14 +794,22 @@ def run_episode_policy(
 
         claim_delay = DelayInjection.from_cfg(scene.cfg, seed=int(seed))
         claim_delay.set_eval_delta(float(sanity.get("claim_eval_delta_s", 0.0)))
+    # Arm targets actually sent (time, 8-D). Proprio rolls forward from these.
+    sent_t: list[float] = []
+    sent_a: list[np.ndarray] = []
+    ee0, q0 = scene.get_ee_pose()
+    sent_t.append(float(getattr(scene, "last_capture_t0", 0.0)))
+    sent_a.append(
+        np.concatenate([ee0, q0, [float(scene.get_gripper_open())]]).astype(np.float64)
+    )
 
     # ===== MAIN EPISODE LOOP =====
     # One turn = one sim step:
-    #   1. read cameras + object
-    #   2. build the 5-number pack
-    #   3. ask the policy for an action
+    #   1. read cameras + object at capture time t_c
+    #   2. build the 5-number pack with Δ_est (reported), never true Δ
+    #   3. on replan: roll proprio from sent targets to t_c + Δ_est; ask the net
     #   4. apply glue rules
-    #   5. step the sim
+    #   5. step the sim; log the target we actually sent
     #   6. log everything
     for t in range(n_steps):
         sanity["_step"] = t
@@ -809,10 +819,18 @@ def run_episode_policy(
         half = max(0.03, float(obj_now[2]) - z_latch.z_table)
         z_top = z_top_from_gt_center(float(obj_now[2]), half_height_m=half)
         sanity["p_hat_z"] = z_latch.update(z_top=z_top, ee_z=ee_z_now)
+        # Capture time for this frame's images / object / pack (one t_c).
+        t_c = float(
+            getattr(scene, "last_capture_t0", scene.get_object_state().timestamp)
+        )
+        delta_est = float(delta)
+        delta_applied = float(delta)
         if claim_delay is not None:
-            t0 = float(getattr(scene, "last_capture_t0", scene.get_object_state().timestamp))
-            samp = claim_delay.sample(t0, mode="eval")
-            sanity["_pack_delta"] = float(samp.reported_delta_s)
+            samp = claim_delay.sample(t_c, mode="eval")
+            # Pack / proprio roll use Δ_est (reported). Motions use applied.
+            delta_est = float(samp.reported_delta_s)
+            delta_applied = float(samp.applied_delta_s)
+            sanity["_pack_delta"] = delta_est
         else:
             sanity["_pack_delta"] = None
         # Empty plan means the net runs this step.
@@ -866,12 +884,23 @@ def run_episode_policy(
         )
         # Latency: the policy plans from the observation lat_steps ago
         # (clamped to the first frame at episode start). L=0: this frame.
-        obs_hist.append((batch, aux))
-        batch_used, aux_used = obs_hist[0]
+        # Keep t_c / Δ_est / applied with the batch so a delayed plan still
+        # uses the capture that produced those images + pack.
+        obs_hist.append((batch, aux, t_c, delta_est, delta_applied))
+        batch_used, aux_used, t_obs, d_est, d_applied = obs_hist[0]
         # cond = the 4 numbers the net sees (zeros in --zero-conditioning).
         cond = aux_used["cond"]
         now_k = t * dt  # step clock for the buffer (the plan's obs is lat_steps older)
         if will_replan:
+            if claim_delay is not None:
+                # Claim path: hand numbers at t_c + Δ_est from targets we sent.
+                from control import overwrite_batch_proprio, roll_proprio_from_targets
+
+                fallback = batch_used["observation.state"][0, :8].detach().cpu().numpy()
+                rolled = roll_proprio_from_targets(
+                    sent_t, sent_a, float(t_obs) + float(d_est), fallback=fallback
+                )
+                overwrite_batch_proprio(batch_used, rolled)
             # Seeded flow-matching noise (else LeRobot draws torch.normal unseeded).
             noise = torch.randn(noise_shape, generator=noise_gen, device=device)
             with torch.inference_mode():
@@ -888,14 +917,20 @@ def run_episode_policy(
             # (newest state), so token, labels and decode share one reference.
             chunk_frame = "abs" if anchor_rel else frames.get("action_frame", "abs")
             chunk = action_from_model(chunk, ee_plan, chunk_frame)
-            d_pack = float(sanity.get("_pack_delta") or delta)
             if action_buf is not None:
-                # Action i was meant for obs time + i*dt. Slots already past are dropped
-                # (the one due this tick is kept); the chunk is tagged with its obs time.
-                t_obs = now_k - lat_steps * dt
-                # Anchored slots: slot 0 is the motion meant for t_obs + Δ (label shift).
-                t_slot0 = t_obs + (d_pack if anchor_rel else 0.0)
-                action_buf.push_chunk(chunk, t0=t_slot0, dt=dt, now=now_k - 1e-6, obs_t=t_obs)
+                # Buffer clock: treat the plan's obs as lat_steps old (can be <0 at
+                # episode start) so already-past slots drop. Claim pack/proprio still
+                # use the stamped capture t_obs + Δ_est above.
+                t_obs_buf = now_k - lat_steps * dt
+                if anchor_rel:
+                    # Motions land on true applied Δ; pack already used Δ_est.
+                    lead = float(d_applied if claim_delay is not None else d_est)
+                else:
+                    lead = 0.0
+                t_slot0 = float(t_obs_buf) + lead
+                action_buf.push_chunk(
+                    chunk, t0=t_slot0, dt=dt, now=now_k - 1e-6, obs_t=float(t_obs_buf)
+                )
             else:
                 plan.extend(chunk)  # play from the first action, however stale
         if action_buf is not None:
@@ -1210,6 +1245,17 @@ def run_episode_policy(
             v_ff = object_velocity_ff(ref_state, holding=holding_ff)
         log["v_ff"].append(np.zeros(3) if v_ff is None else np.asarray(v_ff))
         scene.set_ee_target(pos, quat, grip, vel_w=v_ff)
+        # Book the command we actually sent (claim proprio rolls from this log).
+        sent_t.append(float(now_t))
+        sent_a.append(
+            np.concatenate(
+                [
+                    np.asarray(pos, dtype=np.float64).reshape(3),
+                    np.asarray(quat, dtype=np.float64).reshape(4),
+                    [float(grip)],
+                ]
+            )
+        )
         step_kw = {}
         if reflex_live and substep_ok:
             # Physics-rate reflex: re-aim (and maybe close) before every physics substep.

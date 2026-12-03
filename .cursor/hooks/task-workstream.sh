@@ -22,11 +22,11 @@ if [ -n "$tool" ] && [ "$tool" != "Task" ]; then
   exit 0
 fi
 
-# Hard block: proposals to re-wrap DynamicVLA SM as the Phase-0 expert.
+# Hard block: proposals to re-wrap DynamicVLA SM as the expert.
 if printf '%s\n%s' "$prompt" "$desc" | grep -Eiq \
   'wrap.*(DynamicVLA|PickPlaceStateMachine)|PickPlaceStateMachine.*(expert|G0)|sys\.path.*DynamicVLA.*(expert|simulate)|vendor.*(pick_sm|PlaceStateMachine)'; then
-  msg="Blocked: DynamicVLA SM is not the Phase-0 expert."
-  agent="G0 lesson: DynamicVLA PickPlaceStateMachine/simulate is a dead end (~40% flat). Implement the four-stage expert in foresight/sim/ per foresight_plan.md §4. ppt.md is Isaac connect only. See .cursor/rules/15-own-the-stack.mdc."
+  msg="Blocked: DynamicVLA SM is not the Foresight expert."
+  agent="G0 lesson: DynamicVLA PickPlaceStateMachine/simulate is a dead end (~40% flat). Keep the expert in foresight/sim/. Design: foresight_docs/DESIGN_V3.md. ppt.md is Isaac connect only. See .cursor/rules/15-own-the-stack.mdc."
   jq -n --arg m "$msg" --arg a "$agent" \
     '{permission:"deny", user_message:$m, agent_message:$a}'
   exit 0
@@ -40,7 +40,7 @@ case "$stype" in
       exit 0
     fi
     brief="WORKSTREAM: explore
-Read-only unless the parent explicitly asked for writes. Cite file paths. ppt.md = Isaac connect only. Do not propose wrapping DynamicVLA SM for G0. Verify Isaac APIs in ppt.md or ~/Desktop/IsaacLab. Return: findings / evidence paths / open questions.
+Read-only unless the parent explicitly asked for writes. Cite file paths. Contract: foresight_docs/DESIGN_V3.md. ppt.md = Isaac connect only. Do not propose wrapping DynamicVLA SM. Verify Isaac APIs in ppt.md or ~/Desktop/IsaacLab. Return: findings / evidence paths / open questions.
 
 ---
 "
@@ -63,7 +63,7 @@ if printf '%s\n%s' "$prompt" "$desc" | grep -Eq 'WORKSTREAM:[[:space:]]*(sim-sce
   footer="
 
 ---
-FORESIGHT_LAB_BRIEF: Stay in your WORKSTREAM directories. Preserve state interface (position, velocity, covariance, timestamp, valid). Prefer few lines. Own runtime in this repo — no DynamicVLA expert SM. ppt.md = connect only. Smoke-test imports before wiring. No Phase-skipping. Return: result / evidence / open questions.
+FORESIGHT_LAB_BRIEF: Stay in your WORKSTREAM directories. Design: foresight_docs/DESIGN_V3.md; order: foresight_docs/TASKS.md. Preserve state interface (position, velocity, covariance, timestamp, valid). Relative d_k + per-frame re-anchor; no accel-from-frames; no latent WM. Own runtime in this repo — no DynamicVLA expert SM. ppt.md = connect only. Smoke-test imports before wiring. Do not skip TASKS tiers. Return: result / evidence / open questions.
 "
   new_prompt="${prompt}${footer}"
   printf '%s' "$input" | jq -c --arg p "$new_prompt" '

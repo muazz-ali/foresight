@@ -7,25 +7,26 @@ alwaysApply: true
 
 ## Verify before you invent
 - **Isaac / Omniverse APIs:** confirm against `ppt.md` (connect facts only), installed IsaacLab under `~/Desktop/IsaacLab`, or NVIDIA docs. Never invent `omni.*` / `isaaclab.*` APIs from memory.
-- **Numbers, papers, gate thresholds:** quote `foresight_plan.md`. If unsure, say so and read the file.
+- **Numbers, papers, gate thresholds:** quote `foresight_docs/DESIGN_V3.md` (and `TASKS.md` for order). If unsure, say so and read the file. Do not invent bars from memory of `foresight_plan.md`.
 - **External modules:** before importing into Foresight runtime, run one minimal smoke call. If it fails, debug/fix first — then wire it. Do not paper over with wrappers.
-- **DynamicVLA:** read-only reference for headless *launch* patterns. Never vendor their SM, termination terms, or success latch. State machine is ours (`sim/`, plan §4).
+- **DynamicVLA:** read-only reference for headless *launch* patterns. Never vendor their SM, termination terms, or success latch. Expert is ours (`sim/`).
 
 ## Prefer few lines
-- Default: off-the-shelf (FilterPy, OpenCV CSRT, LeRobot SmolVLA) + thin glue.
+- Default: off-the-shelf (FilterPy, OpenCV, LeRobot SmolVLA) + thin glue. Learned fast tracker is in-scope for M1; do not grow a second net stack around it.
 - If a solution needs a new abstraction layer, base class hierarchy, or config framework — rewrite simpler first.
-- Escalation ladder for tracking: HSV → CSRT → SAM2-tiny *only if needed*. Same idea everywhere: dumbest thing that works.
+- Tracker path: **learned template-heatmap (seen objects)** → on fail / unseen / low confidence → **HSV + Kalman** + re-point. Do not jump to SAM2 / optical flow / latent predictors.
 
 ## Anti-patterns (block these)
-- Driving G0 through DynamicVLA `simulate` / `PickPlaceStateMachine` / `object_picked`
-- "While we're here" refactors, speculative Phase-5 features during Phase 0–1
+- Driving the expert through DynamicVLA `simulate` / `PickPlaceStateMachine` / `object_picked`
+- "While we're here" refactors; starting P2 claim collect before P0/P1 in `TASKS.md`
 - Silent `except: pass`, fake fallbacks that hide broken sensors/filters
-- Claiming a gate passed without logged metrics
+- Claiming M1 or the claim gate without logged metrics / committed gate table
 - Mixing sim conda env with training env
 - Taxonomy that collapses most failures to `off-table` via a loose `z_min` check without logging `max_sm` / lift height
-- Adding AHEAD / DynaWM / PhysMani (or any latent world model) to “fix G1” — steal habits, not nets
-- Calling G1 / the hypothesis dead while Δ is unpacked, eval unglues on open, or n=20
-- Unfreezing the vision encoder because B-zero failed — that is the vector-collapse check working
+- Adding AHEAD / DynaWM / PhysMani (or any latent world model) — steal habits, not nets
+- Fitting acceleration from frames (DESIGN_V3: forecasts get 4–7× worse)
+- Calling the claim dead on scout n=20, or while timing (`t_c` / Δ_est / roll-forward) is still wrong
+- Unfreezing the vision encoder to “fix cameras” while blank-camera / zero-state ablations already test the channel
 
 ## When stuck
 Ask one concrete question or run one minimal experiment. Do not paper over uncertainty with more architecture.

@@ -17,9 +17,9 @@ Install: `~/Desktop/IsaacLab` → `muazzam/IsaacLab`. Connect cookbook: `ppt.md`
 6. **Own the runtime in `sim/`.** Do not `sys.path` DynamicVLA for the state machine or episode loop. Assets from `~/Desktop/muazzam/{objects,scenes}` are fine; their Python SM is not.
 
 ## Foresight specifics
-- Cameras mirror the real rig: static front RGB + wrist RGB-D.
-- Start with scripted object motion; physics rolling later.
-- State machine: plan §4 jobs as stage ids 0–8 on GT `ObjectState`, implemented under `sim/`.
-- Log the conditioning vector *exactly* as the policy will see it.
+- Cameras mirror the real rig: static front RGB + wrist RGB-D. One capture time `t_c` for everything the net reads.
+- Mode 2 scene: one moving target (0–30 cm/s), still look-alike distractors, cubes + low fruit; drop beer/bottle.
+- State machine: stage ids 0–8 on GT `ObjectState`, implemented under `sim/`.
+- Log pointing + relative `d_k`/`g_k` + Δ_est *exactly* as train/eval will see them.
 - Prove **one** successful episode + shapes before scaling collection.
 - Success criterion and failure taxonomy are Foresight-owned; log `max_sm`, `z_max`, `z_end` so taxonomy is diagnosable.

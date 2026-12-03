@@ -3,20 +3,22 @@
 set -uo pipefail
 
 root="/home/gpuadmin/Desktop/foresight"
-ctx="Foresight lab. Source of truth: foresight_plan.md. Contract: AGENTS.md + .cursor/rules/15-own-the-stack.mdc. Tag Tasks: WORKSTREAM: sim-scene|perception|policy|control|eval|explore. Plain English."
+ctx="Foresight lab (design v3). Source of truth: foresight_docs/DESIGN_V3.md. Tasks: foresight_docs/TASKS.md. Contract: AGENTS.md + .cursor/rules/15-own-the-stack.mdc. Two loops: slow VLA (point + relative d_k) + fast tracker re-anchor @ 30 Hz. Gates: M1 then claim (n>=80). Tag Tasks: WORKSTREAM: sim-scene|perception|policy|control|eval|explore. Plain English."
 
 
 if command -v jq >/dev/null 2>&1; then
   jq -n \
     --arg root "$root" \
-    --arg plan "$root/foresight_plan.md" \
+    --arg design "$root/foresight_docs/DESIGN_V3.md" \
+    --arg tasks "$root/foresight_docs/TASKS.md" \
     --arg agents "$root/AGENTS.md" \
     --arg isaac "/home/gpuadmin/Desktop/IsaacLab" \
     --arg ctx "$ctx" \
     '{
       env: {
         FORESIGHT_ROOT: $root,
-        FORESIGHT_PLAN: $plan,
+        FORESIGHT_DESIGN: $design,
+        FORESIGHT_TASKS: $tasks,
         FORESIGHT_AGENTS: $agents,
         ISAACLAB_PATH: $isaac
       },

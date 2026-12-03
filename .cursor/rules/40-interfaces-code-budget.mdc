@@ -1,35 +1,36 @@
 ---
-description: Module code budgets and the conditioning vector contract
+description: Object-state interface, relative actions, and code budgets (design v3)
 globs: "**/perception/**,**/filter/**,**/policy/**,**/control/**,**/executor/**,**/interfaces/**"
 alwaysApply: false
 ---
 
-# Interfaces & code budgets
+# Interfaces & code budgets (design v3)
 
-## Conditioning vector (live pack = **5** numbers — claim Z update)
-Logged / trained layout (`CONDITIONING_LAYOUT`):
-| Field | Dim | Meaning |
-|---|---|---|
-| `p_hat_x/y(t+Δ)` | 2 | Predicted object XY at action-landing time |
-| `p_hat_z` | 1 | Grasp height `z_grasp` (latched; vz = 0) |
-| `v_hat_x/y` | 2 | Object XY velocity |
+## Object state (oracle ↔ estimator swap)
+Same message: `position, velocity, covariance, timestamp, valid`.
+Fast loop fits constant-velocity `(p, v)` over ≥ 10 frames. Forecast: `p̂(τ) = p + v·(τ − t)`.
 
-**Height changes p̂z, never relative d_z** (`z_grasp = max(z_top−g, z_table+c)`).
-Δ (look-ahead) is baked into XY p̂; claim path uses measured/reported Δ via
-`claim_timing`. Legacy G1 used fixed yaml Δ and a **4**-number pack — old
-checkpoints are not bit-compatible; retrain after this change.
+## Slow-loop outputs (not an external 5-number pack)
+VLA emits:
+- **Pointing box** for the named object (crop / template for the fast tracker).
+- Relative chunk `d_k` + gripper `g_k` vs `p̂(τ_k)`, with `τ_k = t_c + Δ_est + k·h`.
 
-Still dropped: `v_hat_z`, `sigma_*`, `valid`, `coast_time`.
+Re-anchor every frame: `target = p̂(now) + d_k`.
+Labels: `d_k = u(t_c + Δ + k·h) − p(t_c + Δ + k·h)` — one Δ per sample shared by roll-forward, forecast, and labels.
+
+Inputs share one capture time `t_c`. Network sees **Δ_est**; motions run at the **applied** Δ.
+Robot roll-forward uses **sent** arm targets, not measured physics.
+
+Legacy G1 “live pack” / fixed yaml Δ checkpoints are not the v3 claim path — retrain after timing + relative labels land (TASKS P0).
 
 ## Budgets (glue, not frameworks)
 | Module | Budget |
 |---|---|
-| Detector glue | ~50 |
-| Tracker | ~100 |
-| 3D lift | ~80 |
-| Kalman filter | ~200 |
-| Policy state append | ~50 |
-| Executor buffer | ~150 |
-| Reflex | ~150 |
+| Pointing / crop glue | ~50 |
+| Learned fast tracker + fallback | ~200 |
+| CV least-squares / forecast | ~80 |
+| Policy heads (point + `d_k`/`g_k`) | ~100 |
+| Streamer + roll-forward | ~150 |
+| Re-anchor + DiffIK / `v̂` feed-forward | ~150 |
 
-If you need more lines, you are probably solving the wrong problem — re-read Section 10 of `foresight_plan.md`.
+If you need more lines, you are probably solving the wrong problem — re-read `foresight_docs/DESIGN_V3.md` §3–4.

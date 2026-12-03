@@ -279,12 +279,9 @@ class PolicyDataset(Dataset):
             raise KeyError(
                 "PolicyDataset needs observation.oracle_state or observation.conditioning"
             )
-        # Frames: rel cond uses clean hand; action_frame chooses the subtract base.
-        ee_clean = state_last[0:3].numpy().astype(np.float64)
-        if not self.aug.zero_conditioning:
-            cond = cond_to_model(cond, ee_clean, self.aug.cond_frame)
         if self.aug.label_shift and "action" in item:
-            # Label chunk = the motions that run from t + Δ on (slot 0 lands at t + Δ).
+            # Label chunk = motions from t+Δ on. Proprio = commanded arm target
+            # live at t+Δ (same Δ as the token) — not the measured pose at capture.
             n = int(self.aug.chunk_size)
             act_all = torch.as_tensor(item["action"], dtype=torch.float32)
             if act_all.shape[0] < shift + n:
@@ -292,9 +289,21 @@ class PolicyDataset(Dataset):
                     f"label_shift needs {shift + n} actions, dataset gave {act_all.shape[0]}; "
                     "load chunk_size + extra_action_steps() action timestamps"
                 )
+            rolled = act_all[shift, :PROPRIO_DIM].clone()
+            if state_seq is not None:
+                state_seq = state_seq.clone()
+                state_seq[..., :PROPRIO_DIM] = rolled
+                state_last = state_seq[-1]
+            else:
+                state_last = state_last.clone()
+                state_last[:PROPRIO_DIM] = rolled
             item["action"] = act_all[shift : shift + n].clone()
             if "action_is_pad" in item:
                 item["action_is_pad"] = torch.as_tensor(item["action_is_pad"])[shift : shift + n]
+        # Frames: rel cond uses (possibly rolled) hand; action_frame chooses the subtract base.
+        ee_clean = state_last[0:3].numpy().astype(np.float64)
+        if not self.aug.zero_conditioning:
+            cond = cond_to_model(cond, ee_clean, self.aug.cond_frame)
         if self.aug.action_frame != "abs" and "action" in item:
             act = torch.as_tensor(item["action"], dtype=torch.float32).clone()
             if self.aug.action_frame == "delta":

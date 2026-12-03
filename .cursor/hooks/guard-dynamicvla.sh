@@ -20,8 +20,8 @@ fi
 # Flag: putting DynamicVLA on PYTHONPATH / importing their simulate/SM for a foresight run.
 if printf '%s' "$cmd" | grep -Eqi \
   'PYTHONPATH=.*DynamicVLA|sys\.path.*(DynamicVLA|dynamicvla)|from[[:space:]]+state_machines|import[[:space:]]+simulate|run_phase0\.py.*DynamicVLA|muazzam/DynamicVLA.*(simulate|pick_sm|state_machines)'; then
-  msg="Command touches DynamicVLA as runtime. Confirm — G0 wrapping that stack failed."
-  agent="Hook: this looks like wiring DynamicVLA simulate/SM into Foresight. Post-G0 policy: own expert in foresight/sim/; ppt.md is Isaac connect only; DynamicVLA is read-only reference. Allow only if intentionally inspecting or migrating assets — not for re-wrapping the expert."
+  msg="Command touches DynamicVLA as runtime. Confirm — wrapping that stack failed (~40%)."
+  agent="Hook: this looks like wiring DynamicVLA simulate/SM into Foresight. Own expert in foresight/sim/; design foresight_docs/DESIGN_V3.md; ppt.md is Isaac connect only; DynamicVLA is read-only reference. Allow only if intentionally inspecting or migrating assets — not for re-wrapping the expert."
   if command -v jq >/dev/null 2>&1; then
     jq -n --arg m "$msg" --arg a "$agent" \
       '{permission:"ask", user_message:$m, agent_message:$a}'

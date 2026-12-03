@@ -1,36 +1,45 @@
 ---
-description: Foresight hypothesis, phases, and what we deliberately do not build
+description: Foresight v3 claim, two-loop architecture, gates, and non-goals
 alwaysApply: true
 ---
 
-# Foresight — mission
+# Foresight — mission (design v3)
 
-**Hypothesis.** Explicit future-state from a physics filter beats implicit/latent predictors for dynamic grasping — smaller, cheaper, easier to debug.
+**Claim.** Plan moves **relative to where the object will be**, **re-anchor every frame** to a fresh `(p, v)`, and **move at the object's speed**. Then grasp error no longer depends on object speed or network delay — only tracker error and arm reach. Success at 20 cm/s / 300 ms should match a still object (within those limits).
 
-**Source of truth:** `foresight_plan.md`. **`ppt.md` = Isaac launch/connect only** (not DynamicVLA architecture). Sim + state machine live in this repo. Do not invent a competing architecture. Words: .
+**Source of truth:** `foresight_docs/DESIGN_V3.md`. Task order: `foresight_docs/TASKS.md`.
+`foresight_plan.md` is history where they disagree. **`ppt.md` = Isaac launch/connect only.**
+Sim + expert live in this repo. Do not invent a competing architecture.
 
-## Four jobs only
-1. **Where/when** → tracker + Kalman filter (~200 lines)
-2. **What/how** → small VLA + 5-number live pack (Δ included; ~12 when filter is live) (~50 lines change)
-3. **Exactly when** → reflex PD + time-to-contact grasp (~150 lines)
-4. **Clock** → timestamped action buffer with overwrite (~150 lines)
+## Two loops only
 
-Total bespoke budget ≈ **1000 lines**. If a change blows past its module budget without a gate reason, stop and simplify.
+**Slow loop (VLA, once per plan ~0.2–1 s)**
+1. One capture time `t_c` for images, robot state, and object state into the net.
+2. Input uses **Δ_est** (predicted delay). Roll robot state forward to `t_c + Δ_est` from **sent** arm targets.
+3. Outputs: a **pointing box** for the named object, plus relative moves `d_k` + gripper `g_k` vs `p̂(τ_k)`.
+4. Streamer plays due moves, drops stale ones, absorbs `Δ − Δ_est`.
 
-## Frozen state interface
-Use this exact message for oracle and estimator (swap = config flag):
-`position, velocity, covariance, timestamp, valid`
+**Fast loop (every frame, 30 Hz)**
+5. Object `(p, v)`: learned template-heatmap tracker on a crop (template from the VLA point);
+   constant-velocity fit over **≥ 10 frames**. Seen objects only. Low confidence / unseen → **HSV + Kalman** + re-point.
+6. Forecast: `p̂(τ) = p + v·(τ − t)`. No acceleration from frames.
+7. Re-anchor: `target = p̂(now) + d_k`. Close when time-to-contact < close time.
+8. Arm: DiffIK + velocity feed-forward `q̇* = J⁺·v̂` (filtered); zero once held.
 
-Phase-1 **live pack** into the policy is 5 numbers: `p_hat_x, p_hat_y, v_hat_x, v_hat_y, delta`. Do not sample Δ in train and omit it from the vector.
+Learned: backbone, pointing, `d_k/g_k`, fast tracker.
+Fixed: roll-forward, forecast, streamer, re-anchor, IK / feed-forward.
 
-## Phase gates (stop on fail — do not build ahead)
-- **G0** expert ≥70% @ 0–20 cm/s (0 / 10 / 15 / 20); collection hundreds/hr
-- **G1** Grasp rate stays flat 0→20 cm/s (<15 pt drop); zero the 4 numbers at eval and success collapses (proof the model uses them). **n≥80 per bin** to claim; 20 is scout. A-vs-B comparison is retired — do not train Model A. Do not call G1 / the hypothesis dead while Δ is unpacked, eval glue unsticks on open, or labels are `{0,4}` vs expert stages.
-- **G2** pred RMSE @250 ms ≤1–2 cm; swap drop <10 pts
-- **G3** throw + timing in one: catch before off-table; buffer/reflex/wrist; recover ≥half late/early; smoother paths; **one last sim collect + one retrain**
-- **G4** real ≥60–70% @ 10–20 cm/s
+## Timing (hard)
+- One `t_c` for every network input.
+- Pack / forecast uses **Δ_est**; motions run at the **applied** Δ.
+- Labels: `d_k = u(t_c + Δ + k·h) − p(t_c + Δ + k·h)` — one Δ per sample.
+- Oracle / estimator swap still uses: `position, velocity, covariance, timestamp, valid`.
+
+## Gates (stop on fail — do not skip tiers in TASKS.md)
+- **M1 (fast tracker):** pre-grasp pos RMSE ≤ 6.1 mm (σ_v 2 cm/s) / ≤ 9.1 mm (3 cm/s); p95 ≤ 10 mm; vel RMSE ≤ 2–3 cm/s; 0/10/20/30 cm/s with distractors; 3 seeds; same frames as HSV; full per-frame path < 33 ms p95 with VLA on.
+- **Claim:** gate table committed before any claim eval; **n ≥ 80** per cell; 95% CIs. Scout n=20 is not a claim.
 
 ## Deliberately do NOT build
-No latent world model (including AHEAD / DynaWM / PhysMani modules), no optical-flow net, no VLA-from-scratch, no 6D pose (centroid+velocity first), no 200K episodes, no second sim collect after Phase 3 freezes, no “throw demos now / timing demos later.”
-No DynamicVLA state machine / `object_picked` latch as the Phase-0 expert (G0 lesson — flat ~40%, unfixable holes).
-No unfreezing vision to “fix cameras” while zero-out already shows the vector is the channel.
+No latent world model, no new generative head, no DynamicVLA at runtime, no accel fit from frames,
+no claiming unseen-object tracker success until TASKS 21, no tall tip-prone objects (beer, bottle) in Mode 2.
+No wrapping DynamicVLA `PickPlaceStateMachine` / `simulate` / `object_picked` as the expert.
