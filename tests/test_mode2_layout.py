@@ -126,3 +126,22 @@ def test_pick_heading_zero_speed_and_impossible_path():
     # 30 cm/s for 3 s = 90 cm: longer than the 44 x 54 cm usable band in any direction.
     assert pick_heading(rng, start_xy=[0.6, 0.0], speed=0.3, horizon_s=3.0,
                         xy_bounds=BOUNDS) is None
+
+
+def test_pick_heading_reach_window():
+    """Smoke 2026-12-13: target must be inside the catch box from entry_s to the horizon."""
+    band = ((0.40, 1.30), (-0.14, 0.14))  # long table: play band runs to the rim
+    reach = ((0.40, 0.75), (-0.14, 0.14))
+    kw = dict(horizon_s=1.5, xy_bounds=band, edge_pad_m=0.03, reach_bounds=reach, reach_from_s=0.5)
+    rng = np.random.default_rng(0)
+    # Static beyond reach → redraw; static inside → zeros.
+    assert pick_heading(rng, start_xy=[1.0, 0.0], speed=0.0, **kw) is None
+    assert np.all(pick_heading(rng, start_xy=[0.6, 0.0], speed=0.0, **kw) == 0.0)
+    # 0.3 m/s from 0.88 m: only coming in fits; every τ in [0.5, 1.5] s is inside reach.
+    for _ in range(20):
+        u = pick_heading(rng, start_xy=[0.88, 0.0], speed=0.3, **kw)
+        assert u is not None and u[0] < 0
+        late = np.array([0.88, 0.0]) + u * 0.3 * np.linspace(0.5, 1.5, 30)[:, None]
+        assert np.all(late[:, 0] <= 0.75 + 1e-9) and np.all(late[:, 0] >= 0.40 - 1e-9)
+    # Too far to come in by 0.5 s (0.95 − 0.15 = 0.80 > 0.75).
+    assert pick_heading(rng, start_xy=[0.95, 0.0], speed=0.3, **kw) is None

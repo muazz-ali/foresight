@@ -49,6 +49,12 @@ scene:
   mode2_motion_horizon_s: 1.5
   mode2_path_clearance_m: 0.10
   mode2_max_layout_redraws: 40
+  # Catch box: the play band runs to the table rim (Mode 1 throw runway), so cap X.
+  # Smoke 2026-12-13: start ≥ 0.75 m → 38% vs 73% below; every close at r ≤ 0.80 m.
+  # From mode2_reach_entry_s to the horizon the target must be inside x ≤ this
+  # (static: start inside). Coming-in starts may be farther: ≤ 0.75 + v·entry.
+  mode2_reach_x_max_m: 0.75
+  mode2_reach_entry_s: 0.5
 
 # Shorter lift / tighter slip for small objects (defaults otherwise from cfg/).
 state_machine_params:

@@ -261,6 +261,24 @@ def test_aim_branch_flag_per_tick(sm):
     assert br == "far_chase"
 
 
+def test_transport_command_moves_at_most_the_speed_cap(sm):
+    """Smoke 2026-12-13: carry/home jumped (hand 1.5 m/s). Commanded point walks ≤ cap·dt."""
+    sm.stage = STAGE_CARRY
+    ee = np.array([0.55, -0.10, 0.20])
+    cap = sm.transport_speed_max_m_s * sm.dt
+    prev = ee.copy()
+    for _ in range(5):  # hand held still: the command alone must not jump
+        cmd = sm.step(_state(ee + [0.0, 0.0, -0.03], [0.0, 0.0, 0.0]), ee, sm._down_quat)
+        assert cmd.stage == STAGE_CARRY
+        assert float(np.linalg.norm(cmd.position - prev)) <= cap + 1e-9
+        prev = np.asarray(cmd.position, dtype=np.float64)
+    assert float(np.linalg.norm(prev - ee)) == pytest.approx(5 * cap, abs=1e-9)
+    # Chase stages are not rate-limited, and leaving transport clears the point.
+    sm.stage = STAGE_APPROACH
+    sm.step(_state([0.55, 0.0, 0.03], [0.0, 0.0, 0.0]), np.array([0.4, 0.0, 0.4]), sm._down_quat)
+    assert sm._transport_cmd is None
+
+
 def test_start_chases_on_the_first_step(sm):
     """Stage 0 does not sit at home. The first step is already the chase."""
     sm.reset()
@@ -519,6 +537,27 @@ def test_in_container_uses_the_arrival_box(sm):
     assert not sm._in_container(np.array([0.50 + sm.place_xy_tol + 0.005, 0.30, 0.05]))
 
 
+def test_in_container_uses_box_footprint_when_size_given(sm):
+    """Smoke 2026-12-13: fruit rolled 3–8 cm inside a 24×12 cm box; that is placed."""
+    from sim.state_machine import BOX_WALL_M
+
+    half = np.array([0.121, 0.061])
+    sm.set_box_poses(CARRY, drop_pos=DROP, box_half_xy=half)
+    c = np.asarray(CARRY, dtype=np.float64)
+    inner = half - BOX_WALL_M
+    assert sm._in_container(c + [0.084, 0.028, 0.0])       # kiwi seed: dx 8.4, dy 2.8 cm
+    assert sm._in_container(c + [inner[0] - 1e-4, 0.0, 0.0])
+    assert not sm._in_container(c + [inner[0] + 1e-3, 0.0, 0.0])
+    assert not sm._in_container(c + [0.0, inner[1] + 1e-3, 0.0])
+    # Ellipse: the AABB corner is outside (a round bowl's corner is table).
+    assert not sm._in_container(c + [0.9 * inner[0], 0.9 * inner[1], 0.0])
+    assert sm.place_xy_tol == pytest.approx(float(np.max(inner)))
+    # No size → back to the arrival ball.
+    sm.set_box_poses(CARRY, drop_pos=DROP)
+    assert sm.place_xy_tol == pytest.approx(sm.arrived_m)
+    assert not sm._in_container(c + [0.05, 0.0, 0.0])
+
+
 def test_arrived_z_tol_is_looser_than_grasp_z(sm):
     """Carry / lower arrival (~30 mm) must not reuse the grasp close Z (~20 mm)."""
     assert sm.place_z_tol == pytest.approx(0.03, abs=1e-9)
@@ -527,6 +566,7 @@ def test_arrived_z_tol_is_looser_than_grasp_z(sm):
 
 def test_go_home_rises_above_the_rim_before_crossing(sm):
     """After the drop, rise above the rim with XY held, then head to the start pose."""
+    sm.transport_speed_max_m_s = 1e6  # goal geometry here; speed cap tested separately
     sm.stage = STAGE_HOME
     ee = np.array([0.50, 0.30, 0.06])
     obj = np.array([0.50, 0.30, 0.04])
@@ -548,6 +588,7 @@ def test_go_home_does_not_cross_early_on_z_alone(sm):
     Old gate used ``ee_z >= clear - arrived`` and started the home move while
     still inside the box walls (Mode-2 beer drag-out).
     """
+    sm.transport_speed_max_m_s = 1e6  # goal geometry here; speed cap tested separately
     sm.stage = STAGE_HOME
     ee = np.array([0.50, 0.30, 0.06])
     obj = np.array([0.50, 0.30, 0.04])

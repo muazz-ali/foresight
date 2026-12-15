@@ -164,6 +164,10 @@ def off_table_stash_xyz(
     )
 
 
+class NoClearPath(RuntimeError):
+    """No layout could host a catchable path at this speed: skip the seed, not a failure."""
+
+
 def pick_heading(
     rng: np.random.Generator,
     *,
@@ -176,6 +180,8 @@ def pick_heading(
     container_xy: np.ndarray | None = None,
     container_clearance_m: float = 0.15,
     edge_pad_m: float = 0.03,
+    reach_bounds: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    reach_from_s: float = 0.0,
     tries: int = 64,
     n_check: int = 20,
 ) -> np.ndarray | None:
@@ -184,21 +190,39 @@ def pick_heading(
     The straight path ``start + heading·speed·τ`` for τ in [0, horizon_s] must stay
     inside the play band (minus ``edge_pad_m``), at least ``clearance_m`` from every
     still distractor, and ``container_clearance_m`` from the bowl. Speed 0 → zeros.
+
+    ``reach_bounds``: the arm's catch box. For τ in [reach_from_s, horizon_s] the
+    path must also sit inside it (a static target must start inside it). The start
+    may lie beyond reach only if the target is coming in — smoke 2026-12-13: starts
+    past ~0.78 m that stayed out never engaged, and targets leaving reach went off-table.
     """
-    if float(speed) <= 0.0:
-        return np.zeros(2, dtype=np.float64)
     p0 = np.asarray(start_xy, dtype=np.float64).reshape(-1)[:2]
+    if reach_bounds is not None:
+        (rx0, rx1), (ry0, ry1) = reach_bounds
+        r_lo = np.array([rx0, ry0], dtype=np.float64)
+        r_hi = np.array([rx1, ry1], dtype=np.float64)
+    if float(speed) <= 0.0:
+        if reach_bounds is not None and (np.any(p0 < r_lo) or np.any(p0 > r_hi)):
+            return None
+        return np.zeros(2, dtype=np.float64)
     (xmin, xmax), (ymin, ymax) = xy_bounds
     lo = np.array([xmin, ymin], dtype=np.float64) + float(edge_pad_m)
     hi = np.array([xmax, ymax], dtype=np.float64) - float(edge_pad_m)
     obs = [np.asarray(o, dtype=np.float64).reshape(-1)[:2] for o in obstacles_xy]
     ctr = None if container_xy is None else np.asarray(container_xy, dtype=np.float64).reshape(-1)[:2]
-    taus = np.linspace(0.0, float(horizon_s), int(n_check))
+    # Exact window start in the grid: path is a line and the box convex, so its ends decide.
+    taus = np.union1d(
+        np.linspace(0.0, float(horizon_s), int(n_check)),
+        [min(max(float(reach_from_s), 0.0), float(horizon_s))],
+    )
+    late = taus >= float(reach_from_s)
     for _ in range(int(tries)):
         ang = float(rng.uniform(0.0, 2.0 * np.pi))
         u = np.array([np.cos(ang), np.sin(ang)], dtype=np.float64)
         path = p0[None, :] + u[None, :] * float(speed) * taus[:, None]
         if np.any(path < lo) or np.any(path > hi):
+            continue
+        if reach_bounds is not None and (np.any(path[late] < r_lo) or np.any(path[late] > r_hi)):
             continue
         if any(np.min(np.linalg.norm(path - o, axis=1)) < float(clearance_m) for o in obs):
             continue

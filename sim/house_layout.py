@@ -23,6 +23,15 @@ YUP_TO_ZUP_WXYZ = (0.7071068, 0.7071068, 0.0, 0.0)
 # Pad used when checking if an anchor bumps into furniture / walls / cameras.
 _COLLISION_PAD = 0.25
 
+# Arm work volume in the robot frame (m; x toward the table, z up from the table top).
+# Link-centre envelope of every successful Mode-2 smoke episode (2026-12-14:
+# x −0.16..0.76, |y| ≤ 0.52, z ≤ 0.66) + 0.10 m (Franka link radius ~0.09).
+# Bottom 0.05: chairs tucked under the far rim (top +0.03) are not in the way.
+# Why: anchors were checked only at a point; a lamp 0.62 m over Table_00014 pinned
+# the arm in all 16 cube_yellow smoke episodes (never reached / never got home).
+_ARM_VOLUME_LO = np.array([-0.26, -0.62, 0.05])
+_ARM_VOLUME_HI = np.array([0.86, 0.62, 0.76])
+
 
 # --- small quaternion helpers (wxyz is our convention; scipy wants xyzw) ---
 def _wxyz_to_xyzw(q) -> np.ndarray:
@@ -140,6 +149,15 @@ def _camera_world_pos(anchor: dict, cam: dict) -> np.ndarray:
     return r.apply(np.asarray(cam["position"], dtype=float)) + anchor["pos"]
 
 
+def _arm_volume_box(anchor: dict) -> tuple[np.ndarray, np.ndarray]:
+    """House-frame AABB of the arm work volume for a robot mounted on ``anchor``."""
+    R = _rot_from_wxyz(anchor["quat"]).as_matrix()
+    lo, hi = _ARM_VOLUME_LO, _ARM_VOLUME_HI
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    w = corners @ R.T + np.asarray(anchor["pos"], dtype=float)
+    return w.min(axis=0), w.max(axis=0)
+
+
 def _ranges_overlap(amin, amax, bmin, bmax) -> bool:
     return (
         amin[0] < bmax[0]
@@ -167,6 +185,8 @@ def find_tables(usd_path: Path, cameras: list[dict]) -> list[TableInfo]:
         carry a 'height' attribute,
       - build 4 edge-midpoint anchors, drop any that would collide (0.25 m pad)
         with other furniture, walls, or a camera mounted on that anchor,
+      - also drop any whose arm work volume (``_ARM_VOLUME_*``) holds other
+        furniture or walls (lamps, sofas, chair backs),
       - keep the table only if at least one long-side anchor survives,
       - force the bbox top to the table 'height'.
 
@@ -213,16 +233,19 @@ def find_tables(usd_path: Path, cameras: list[dict]) -> list[TableInfo]:
 
         anchors = _make_anchors(bmin, bmax, height)
 
-        # Drop anchors that collide with any other furniture / wall, or whose
-        # mounted camera would collide.
+        # Drop anchors that collide with any other furniture / wall, whose
+        # mounted camera would collide, or whose arm volume holds an obstacle.
         others = [p for p in furniture if p != prim] + structure
+        arm_boxes = [_arm_volume_box(a) for a in anchors]
         for other in others:
             o_box = bbox_cache.ComputeWorldBound(other).ComputeAlignedBox()
             o_min, o_max = _bbox_to_np(o_box)
-            for a in anchors:
+            for a, (v_min, v_max) in zip(anchors, arm_boxes):
                 if a["collision"]:
                     continue
-                if _point_box_collides(o_min, o_max, a["pos"]):
+                if _point_box_collides(o_min, o_max, a["pos"]) or _ranges_overlap(
+                    o_min, o_max, v_min, v_max
+                ):
                     a["collision"] = True
                     continue
                 for cam in cameras:

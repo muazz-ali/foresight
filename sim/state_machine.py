@@ -56,6 +56,10 @@ STAGE_OPEN = 6
 STAGE_HOME = 7
 STAGE_DONE = 8
 
+# Container AABB half-size minus this = semi-axes of the "landed inside" ellipse
+# (thin walls). Ellipse, not rectangle: Mode 1 bowls are round, so AABB corners are table.
+BOX_WALL_M = 0.01
+
 # Which chase-aim formula ran this tick. Index = int code logged per tick
 # (h5 ``aim_branch``). "none" = no chase aim computed (other stages / bail-outs).
 AIM_BRANCHES = ("none", "far_chase", "settle", "forecast_off")
@@ -183,6 +187,8 @@ class PickPlaceStateMachine:
         # Extra aim time. 0: joint speed feed already covers fingertip lag.
         self.robot_approach_pad_s = self._f("robot_approach_pad_s", 0.0)
         self.robot_speed_max_m_s = self._f("robot_speed_max_m_s")
+        # Carry / lower / home / done: commanded point moves at most this fast.
+        self.transport_speed_max_m_s = self._f("transport_speed_max_m_s")
         # Passes of "guess travel time -> re-aim -> guess again" (default 3).
         self.aim_refine_iters = int(self._p.get("aim_refine_iters", 3))
 
@@ -212,6 +218,7 @@ class PickPlaceStateMachine:
         self.place_z_tol = self.arrived_m
         # "In the bowl" is the same box around the bowl center. Release Z is separate.
         self.place_xy_tol = self.arrived_m
+        self._box_inner_half_xy: np.ndarray | None = None  # set_box_poses(box_half_xy=...)
         # Ball around the start pose. Inside it, go-home can finish.
         self.home_radius_m = self._f("home_radius_m", 0.10)
 
@@ -340,12 +347,24 @@ class PickPlaceStateMachine:
         quat_wxyz: np.ndarray | None = None,
         *,
         drop_pos: np.ndarray | None = None,
+        box_half_xy: np.ndarray | None = None,
     ) -> None:
         """Carry pose (box XY + clear Z); ``drop_pos`` is inside the box.
 
         Called once per episode because the box moves between episodes.
         If no ``drop_pos`` is given, we drop at the carry point.
+        ``box_half_xy``: container half-size (m, axis-aligned). Given → "in the box"
+        is the ellipse inscribed in its inner footprint, not the 3 cm arrival ball
+        (smoke 2026-12-13: fruit rolled 3–8 cm inside a 24×12 cm box, never finished).
         """
+        if box_half_xy is None:
+            self._box_inner_half_xy = None
+            self.place_xy_tol = self.arrived_m
+        else:
+            inner = np.asarray(box_half_xy, dtype=np.float64).reshape(2) - BOX_WALL_M
+            self._box_inner_half_xy = np.maximum(inner, self.arrived_m)
+            # Success radius (sim/success.py) never stricter than this stage gate.
+            self.place_xy_tol = float(np.max(self._box_inner_half_xy))
         p = np.asarray(carry_pos, dtype=np.float64).reshape(3)
         q = self._down_quat.copy() if quat_wxyz is None else np.asarray(
             quat_wxyz, dtype=np.float64
@@ -464,6 +483,7 @@ class PickPlaceStateMachine:
         self._home_crossing = False  # go-home leg 3 started (latched; see _home_target)
         self._open_anchor: np.ndarray | None = None  # hand pose when open began
         self._lift_anchor: np.ndarray | None = None  # hand pose when lift began
+        self._transport_cmd: np.ndarray | None = None  # rate-limited carry/home point
         self._z_latch.reset()
         self.z_grasp: float | None = None  # expert aim height
         self.p_hat_z: float | None = None  # policy pack height
@@ -820,6 +840,9 @@ class PickPlaceStateMachine:
 
     def _in_container(self, obj: np.ndarray) -> bool:
         """True when the object's XY is over the box. This is the "it landed" check for stages 7 and 8."""
+        if self._box_inner_half_xy is not None:
+            d = (np.asarray(obj[:2], dtype=np.float64) - self.carry_pose[:2]) / self._box_inner_half_xy
+            return bool(float(d @ d) <= 1.0)
         return float(np.linalg.norm(obj[:2] - self.carry_pose[:2])) < self.place_xy_tol
 
     # ------------------------------------------------------------------ core state machine logic 
@@ -1183,6 +1206,23 @@ class PickPlaceStateMachine:
                     100.0 * float(self.grasp_xyz_ok_m[1]),
                     100.0 * float(self.grasp_xyz_ok_m[2]),
                 )
+
+        # Transport stages: walk the commanded point toward the stage target at
+        # ≤ transport_speed_max_m_s. A raw jump made DiffIK slew at the Franka joint
+        # limit (2.61 rad/s; hand 1.5 m/s p95 in carry/home, smoke 2026-12-13).
+        # Arrival checks above still use the real target, not this point.
+        if self.stage in (STAGE_CARRY, STAGE_LOWER, STAGE_HOME, STAGE_DONE):
+            if self._transport_cmd is None:
+                self._transport_cmd = ee.copy()
+            step = np.asarray(target, dtype=np.float64) - self._transport_cmd
+            cap = float(self.transport_speed_max_m_s) * float(self.dt)
+            n = float(np.linalg.norm(step))
+            if n > cap:
+                step = step * (cap / n)
+            self._transport_cmd = self._transport_cmd + step
+            target = self._transport_cmd.copy()
+        else:
+            self._transport_cmd = None
 
         # DiffIK FF: pass v̂_obj (observed/coast object velocity — same vector
         # ``_forecast`` integrates). Never FD of aim. Fixed poses → v=0.

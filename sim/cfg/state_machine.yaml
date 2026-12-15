@@ -31,6 +31,10 @@ state_machine_params:
   robot_distance_to_object_m: 0.1   # farther than this → slip
   arrived_xyz_m: 0.03               # |dx|, |dy|, and |dz| all inside this before next stage
   release_below_rim_m: 0.01         # open at container center, this far under the rim
+  # Carry / lower / home: commanded point speed cap (m/s). Uncapped, the arm slewed at
+  # the joint limit (hand 1.5 m/s, "jumps home"). 0.3 would overrun episode_max_s
+  # (est. p95 268 frames vs 240); 0.5 → est. p50 147, max 234 (smoke 2026-12-13).
+  transport_speed_max_m_s: 0.5
 
   # --- stage 7: home ---
   home_radius_m: 0.1                # within 0.10 m of start pose: stage can finish

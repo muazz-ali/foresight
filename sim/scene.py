@@ -1362,7 +1362,7 @@ class Phase0Scene:
         path are redrawn (logged as ``layout_redraws``); never silently made static.
         """
         from sim.house_layout import sit_half_height_m, tip_on_side_static_quat_wxyz
-        from sim.mode2_layout import off_table_stash_xyz, pick_heading
+        from sim.mode2_layout import NoClearPath, off_table_stash_xyz, pick_heading
         from sim.mode2_layout import randomize as mode2_randomize
 
         rng = np.random.default_rng(int(seed))
@@ -1392,6 +1392,13 @@ class Phase0Scene:
         speed = float(speed)
         horizon = float(sc.get("mode2_motion_horizon_s", 1.5))
         ctr_xy = None if self.container is None else self._container_pos[:2]
+        # Catch box = play band with X capped inside reach (play band runs to the table rim).
+        (bx0, bx1), (by0, by1) = self._xy_bounds
+        reach_bounds = (
+            (float(bx0), min(float(bx1), float(_require(self.cfg, "scene", "mode2_reach_x_max_m")))),
+            (float(by0), float(by1)),
+        )
+        reach_from_s = float(_require(self.cfg, "scene", "mode2_reach_entry_s"))
         heading = np.zeros(2, dtype=np.float64)
         layout = None
         n_redraw = 0
@@ -1424,14 +1431,17 @@ class Phase0Scene:
                 container_xy=ctr_xy,
                 container_clearance_m=float(sc.get("mode2_container_clearance_m", 0.15)),
                 edge_pad_m=float(self._spawn_xy_pad),
+                reach_bounds=reach_bounds,
+                reach_from_s=reach_from_s,
             )
             if u is not None:
                 heading = u
                 break
             n_redraw += 1
         else:
-            raise RuntimeError(
-                f"Mode 2: no clear {horizon:.2f} s path at {speed:.2f} m/s after "
+            raise NoClearPath(
+                f"Mode 2: no clear {horizon:.2f} s path at {speed:.2f} m/s inside reach "
+                f"x<={reach_bounds[0][1]:.2f} m from {reach_from_s:.2f} s after "
                 f"{n_redraw} layouts (seed={seed}); lower mode2_motion_horizon_s or speed"
             )
         lin_vel = np.array([heading[0] * speed, heading[1] * speed, 0.0], dtype=np.float64)

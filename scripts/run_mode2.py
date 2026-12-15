@@ -96,6 +96,7 @@ def _setup_logging(output_dir: str | Path, *, debug: bool = False) -> Path:
 def run(args, scene, sm) -> dict:
     """Run ``n`` static Mode-2 episodes. Returns a small summary dict."""
     from sim.collect import episode_for_json, run_episode, write_episode_h5
+    from sim.mode2_layout import NoClearPath
     from sim.state_machine_logs import log_blank, log_event, log_result, log_section
     from sim.success import classify_failure, episode_diagnostics, episode_success
 
@@ -104,16 +105,22 @@ def run(args, scene, sm) -> dict:
     metrics_path = out_dir / "metrics.jsonl"
     n = int(args.n_simulations)
     seed0 = int(args.seed)
-    attempts = successes = 0
+    attempts = successes = skipped = 0
+    by_speed: dict[str, dict[str, int]] = {}
     t0 = time.time()
     log = logging.getLogger()
     log_section(log, "Mode 2  (moving target + still distractors + language)")
 
-    while attempts < n:
-        seed = seed0 + attempts
-        speed = float(args.speeds[attempts % len(args.speeds)])
+    # n = seeds tried. A seed whose table cannot host a catchable path at this speed
+    # is skipped (skipped.jsonl), not scored: smoke 2026-12-13 counted 38 such
+    # layout crashes as failures and wrote no h5.
+    while attempts + skipped < n:
+        i = attempts + skipped
+        seed = seed0 + i
+        speed = float(args.speeds[i % len(args.speeds)])
+        cell = by_speed.setdefault(f"{speed:.2f}", {"attempts": 0, "successes": 0, "skipped": 0})
         log_blank(log)
-        log_event(log, f"--- Episode {attempts + 1} of {n}  (seed {seed}) ---")
+        log_event(log, f"--- Episode {i + 1} of {n}  (seed {seed}) ---")
         episode = None
         meta: dict = {}
         err = None
@@ -148,14 +155,23 @@ def run(args, scene, sm) -> dict:
                 place_stage=int(sm.stage_schema.done),
                 z_placed_max_above_container=z_place_max,
             )
+        except NoClearPath as ex:
+            logging.warning("Episode skipped (seed=%s, %.2f m/s): %s", seed, speed, ex)
+            skipped += 1
+            cell["skipped"] += 1
+            with open(out_dir / "skipped.jsonl", "a") as fp:
+                fp.write(json.dumps({"seed": seed, "speed_m_s": speed, "reason": str(ex)}) + "\n")
+            continue
         except Exception as ex:
             logging.exception("Episode crashed (seed=%s): %s", seed, ex)
             err = str(ex)
             success = False
 
         attempts += 1
+        cell["attempts"] += 1
         if success:
             successes += 1
+            cell["successes"] += 1
 
         diag = episode_diagnostics(episode, z_lift_min=float(sm.lift_height_m))
         failure = classify_failure(
@@ -249,12 +265,17 @@ def run(args, scene, sm) -> dict:
         "attempts": attempts,
         "successes": successes,
         "success_rate": rate,
+        "skipped": skipped,
+        "by_speed": by_speed,
         "elapsed_s": elapsed,
         "seed0": seed0,
     }
     with open(out_dir / "summary.json", "w") as fp:
         json.dump(summary, fp, indent=2)
-    log_event(log, f"Mode 2 done: {successes}/{attempts} = {100.0 * rate:.0f}%")
+    log_event(
+        log,
+        f"Mode 2 done: {successes}/{attempts} = {100.0 * rate:.0f}%  (skipped {skipped}: no catchable layout)",
+    )
     print(json.dumps(summary, indent=2))
     return summary
 
