@@ -69,8 +69,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help=(
-            "conditioning look-ahead (s); default is sm.policy_look_ahead_s "
-            "(else lookahead_s)"
+            "conditioning look-ahead (s); default is sm.policy_look_ahead_s"
         ),
     )
     p.add_argument("--robot", default="franka", choices=["franka"])
@@ -210,7 +209,7 @@ def run_collection(args, scene, sm) -> dict:
                     float(args.delta)
                     if args.delta is not None
                     else float(
-                        getattr(sm, "policy_look_ahead_s", sm.max_aim_ahead_s)
+                        sm.policy_look_ahead_s
                     )
                 ),
             )
@@ -253,6 +252,7 @@ def run_collection(args, scene, sm) -> dict:
             schema=sm.stage_schema,
             off_table=bool(meta.get("off_table", False)),
             abort_reason=meta.get("abort_reason"),
+            slipped=bool(meta.get("slipped", False)),
         )
         # A crash overrides any other label: no trustworthy data to classify.
         if err:
@@ -320,11 +320,7 @@ def run_collection(args, scene, sm) -> dict:
                             float(
                                 meta.get(
                                     "delta",
-                                    getattr(
-                                        sm,
-                                        "policy_look_ahead_s",
-                                        sm.max_aim_ahead_s,
-                                    ),
+                                    sm.policy_look_ahead_s,
                                 )
                             )
                         ],
@@ -335,7 +331,7 @@ def run_collection(args, scene, sm) -> dict:
             if args.debug:
                 from sim.video import gates_from_state_machine, write_debug_mp4
 
-                fps = int(scene.cfg.get("static_camera", {}).get("fps", 25))
+                fps = int(scene.cfg["static_camera"]["fps"])
                 write_debug_mp4(
                     episode,
                     speed_dir / f"{ep_name}.mp4",

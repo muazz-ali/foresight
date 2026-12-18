@@ -27,7 +27,6 @@ import json
 import logging
 import math
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -114,7 +113,11 @@ def freeze_config(out: Path, cfg_path: Path) -> Path:
     """
     out.mkdir(parents=True, exist_ok=True)
     snap = out / "phase0_cfg_snapshot.yaml"
-    shutil.copy2(cfg_path, snap)
+    # Resolved, not copied: a copy keeps relative ``include: cfg/*.yaml`` that do not
+    # exist under ``out`` (and would not be frozen if they did).
+    from interfaces.config import _load_yaml_raw
+
+    snap.write_text(yaml.safe_dump(_load_yaml_raw(Path(cfg_path)), sort_keys=False))
     overrides = {
         "_note": "B1 overrides applied after load_yaml(snapshot). Do not edit mid-run.",
         "_t_close": "SPEC-DERIVED",
@@ -397,7 +400,7 @@ def _run_isaac_phases(args: argparse.Namespace, out: Path, log: logging.Logger) 
             }
             with (cell_dir / f"{stem}.json").open("w") as fp:
                 json.dump(payload, fp, indent=2, default=str)
-            fps = int(cfg.get("static_camera", {}).get("fps", 25))
+            fps = int(cfg["static_camera"]["fps"])
             video_path = cell_dir / f"{stem}.mp4"
             write_debug_mp4(
                 ep, video_path, fps=fps, gates=gates_from_state_machine(sm)

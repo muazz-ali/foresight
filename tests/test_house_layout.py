@@ -417,13 +417,20 @@ def test_look_at_quat_emits_toward_target():
         assert float(np.dot(emit, want)) > 0.99, (pos, emit, want)
 
 
+def _lighting() -> dict:
+    from interfaces.config import load_yaml
+
+    return load_yaml(Path(__file__).resolve().parents[1] / "sim" / "phase0_cfg.yaml")["lighting"]
+
+
 def test_sample_light_ranges():
     rng = np.random.default_rng(3)
     cam = (1.0, 0.0, 0.60)
+    lit = _lighting()
     for _ in range(50):
-        light = sample_light(rng, cam)
-        assert 4000 <= light["temperature"] <= 8000
-        assert 150.0 <= light["intensity"] <= 750.0
+        light = sample_light(rng, cam, lighting=lit)
+        assert lit["temperature"][0] <= light["temperature"] <= lit["temperature"][1]
+        assert lit["intensity"][0] <= light["intensity"] <= lit["intensity"][1]
         x, y, z = light["position"]
         # Behind / above the camera: further out in +X than the lens, or higher.
         assert light["style"] in ("behind", "above", "behind_above")
@@ -435,8 +442,9 @@ def test_sample_light_ranges():
 def test_sample_light_stays_camera_side():
     rng = np.random.default_rng(9)
     cam = np.array([1.0, 0.0, 0.60])
+    lit = _lighting()
     for _ in range(100):
-        light = sample_light(rng, cam)
+        light = sample_light(rng, cam, lighting=lit)
         pos = np.asarray(light["position"], dtype=float)
         # Vector from cam to light should not point toward the table (-X).
         delta = pos - cam

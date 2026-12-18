@@ -38,8 +38,8 @@ WHAT SUCCESS LOOKS LIKE (see foresight_plan.md for the real gate text)
 FAILURE LABELS (policy only)
   The code currently stores: never-held | held-no-lift | lifted-no-place |
   success. The plan calls the first two never-glued and glued-no-lift.
-  "Held" means welded to the hand, or the diagnostic finger hold with
-  --no-attach. Labels use the 0/1 holding log and max object height via
+  "Held" means the grasp latch closed on the object, or the diagnostic
+  finger hold with --no-attach. Labels use the 0/1 holding log and max object height via
   sim.success.classify_policy_failure.
   We do not use the expert stage labels here.
   Physics-grasp (house / throw) episodes also get a timing label
@@ -168,7 +168,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-attach",
         action="store_true",
-        help="Diagnostic: never weld/glue the object; rely on finger close + PhysX only",
+        help="Diagnostic: never set the grasp latch; rely on finger close + PhysX only",
     )
     p.add_argument(
         "--force-place",
@@ -463,7 +463,6 @@ def build_obs_batch(
     imgs = scene.get_images() if images is None else images
     ee_pos, ee_quat = scene.get_ee_pose()
     # Same channel as collect/convert: commanded open∈{0,1}, not raw finger width.
-    # (Fingers are snapped to this command on attach; see Phase0Scene._snap_fingers.)
     grip_cmd = float(scene.get_gripper_open())
     sanity = sanity or {}
     grip_seen = {"open": 1.0, "closed": 0.0}.get(sanity.get("gripper_state", "none"), grip_cmd)
@@ -643,11 +642,10 @@ def run_episode_policy(
     meta["checkpoint"] = checkpoint
     meta["n_action_steps"] = None if n_action_steps is None else int(n_action_steps)
     meta["delta"] = float(delta)
-    # House / throw default: real PhysX grasp (attach frees the object, no weld).
-    physics_grasp = not bool(getattr(scene, "weld_grasp", True))
-    meta["grasp_mode"] = "physics" if physics_grasp else "weld"
-    # --force-place is a weld-era debug helper; skip it on physics grasps.
-    if physics_grasp and force_place:
+    # Real PhysX grasp (attach frees the object).
+    meta["grasp_mode"] = "physics"
+    # --force-place is a weld-era debug helper; physics grasps skip it.
+    if force_place:
         logging.warning("physics grasp: ignoring --force-place (no weld to script-place)")
         force_place = False
         meta["force_place"] = False
@@ -666,8 +664,6 @@ def run_episode_policy(
         close_time = gripper_close_time(scene.cfg)
     reflex = None
     if reflex_on:
-        if not physics_grasp:
-            logging.warning("--reflex on in weld mode: reflex close feeds the weld latch")
         reflex = ReflexClose(close_time=float(close_time[0]), radius=0.10, vmax=0.5)
         reflex.reset()
     action_buf = ActionBuffer(max_age=0.20) if action_buffer_on else None
@@ -772,7 +768,7 @@ def run_episode_policy(
     noise_shape = (1, int(policy.config.chunk_size), int(policy.config.max_action_dim))
     last_act = None
     # --- glue state (all reset each episode) ---
-    attached = False  # object is welded to the hand ("glued")
+    attached = False  # grasp latch: object freed to PhysX in the closed hand ("glued")
     gripping = False  # --no-attach: fingers closed near object (physics hold)
     placed = False  # opened after a hold (release/place done)
     lift_frames = 0  # steps spent holding the object above 12 cm
@@ -786,16 +782,8 @@ def run_episode_policy(
     place_xy = carry_pose[:2].copy()
     retract_z = float(max(carry_pose[2], drop_pos[2] + 0.08))
     carry_xyz = np.array([place_xy[0], place_xy[1], retract_z], dtype=np.float64)
-    home_xyz = np.asarray(
-        scene.cfg.get("robot", {}).get("init_pose", [0.45, 0.0, 0.40])[:3],
-        dtype=np.float64,
-    )
-    down_quat = np.asarray(
-        scene.cfg.get("robot", {}).get("init_pose", [0.45, 0.0, 0.40, 0.0, 1.0, 0.0, 0.0])[3:7],
-        dtype=np.float64,
-    )
-    if down_quat.size != 4:
-        down_quat = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+    init_pose = np.asarray(scene.cfg["robot"]["init_pose"], dtype=np.float64).reshape(7)
+    home_xyz, down_quat = init_pose[:3].copy(), init_pose[3:].copy()
 
     # Claim Z: same collect/lock latch as the expert (p̂z).
     from interfaces.grasp_height import ZLatch, z_top_from_gt_center
@@ -1008,8 +996,7 @@ def run_episode_policy(
         pos, quat, grip = action_to_ee(last_act)
 
         # ----- GLUE (grasp latch) -----
-        # Weld mode (optional use_weld_grasp): close near object → weld attach.
-        # Physics mode (Phase 3 throw): close near object → free to PhysX (no weld).
+        # Close near object → free to PhysX in the closed hand.
         # --no-attach: never set attach; finger contact only.
         obj = scene.get_object_state()
         ee, ee_q = scene.get_ee_pose()
@@ -1116,7 +1103,7 @@ def run_episode_policy(
         if holding_now and float(obj.position[2]) >= 0.12:
             lift_frames += 1
 
-        # Smooth pick: short closed + near dwell before welding (avoid instant snap).
+        # Smooth pick: short closed + near dwell before the grasp latch.
         # Close within 5 cm for 1 step (3 steps in --force-place) to glue.
         attach_dist = 0.05
         attach_dwell_need = 3 if force_place else 1
@@ -1225,8 +1212,8 @@ def run_episode_policy(
 
         # ----- Turn the glue decision into 3 flags for the sim step -----
         #   kin    = object slides on its belt path (not yet held, not placed)
-        #   attach = weld hand (legacy) OR free-to-PhysX close (physics grasp)
-        #   freeze = park object after release (weld mode only; physics ignores it)
+        #   attach = free-to-PhysX close (physics grasp)
+        #   freeze = passed through; the scene ignores it
         # holding_log is the 0/1 value saved in log["holding"].
         if no_attach:
             # Diagnostic path: never set attach. "gripping" = hand closed within 5 cm.
@@ -1245,8 +1232,8 @@ def run_episode_policy(
             kin = (not gripping) and (not freeze)
             holding_log = float(gripping)
         else:
-            # Close near the object → attach_flag. Weld mode glues; physics mode
-            # frees the object to PhysX with fingers closed (scene decides).
+            # Close near the object → attach_flag: the scene frees the object to
+            # PhysX with fingers closed.
             if (
                 (not placed)
                 and (not attached)
@@ -1262,7 +1249,7 @@ def run_episode_policy(
                 attached = False
                 placed = True
             # Physics: slip if the object flees while we still command close.
-            if physics_grasp and attached and dist > 0.10 and want_close:
+            if attached and dist > 0.10 and want_close:
                 logging.info("physics slip at t=%d dist=%.3f m", t, dist)
                 attached = False
                 if reflex is not None:  # lost it: let the reflex try again
@@ -1272,13 +1259,7 @@ def run_episode_policy(
                     reflex_close_t_list.append(reflex_close_t)
                     reflex_close_t = None
             attach_flag = bool(attached)
-            freeze = bool(
-                (not physics_grasp)
-                and (
-                    (placed and not attached)
-                    or (force_place and fp_stage >= _FP_UNGLUE and not attached)
-                )
-            )
+            freeze = False
             kin = (not attached) and (not freeze)
             holding_log = float(attached)
 
@@ -1320,7 +1301,7 @@ def run_episode_policy(
                 sc.set_ee_target(p, _quat, 0.0 if out.close else _grip)
                 # Physics grasp: closing mid-step must also stop the scripted coast,
                 # else the object is teleported through the closing fingers.
-                if out.close and physics_grasp and hasattr(sc, "release_object"):
+                if out.close and hasattr(sc, "release_object"):
                     sc.release_object()
 
             step_kw["substep_cb"] = _reflex_substep
@@ -1778,7 +1759,7 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
         if save_images and episode:
             from sim.video import write_debug_mp4
 
-            fps = int(scene.cfg.get("static_camera", {}).get("fps", 25))
+            fps = int(scene.cfg["static_camera"]["fps"])
             tag = "ok" if ok else tax
             mp4 = out_dir / f"eval_model_v{speed:.2f}_s{seed}_{tag}.mp4"
             sv = meta.get("sanity") or {}

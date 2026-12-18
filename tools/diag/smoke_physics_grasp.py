@@ -65,6 +65,7 @@ def main() -> None:
                 z_lift_min=sm.lift_height_m,
                 schema=sm.stage_schema,
                 off_table=meta["off_table"],
+                slipped=bool(meta.get("slipped", False)),
             )
             print(
                 f"[smoke] speed={speed:.2f} seed={seed} mode={meta['grasp_mode']} "

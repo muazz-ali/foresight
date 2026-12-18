@@ -172,7 +172,7 @@ def main() -> None:
                     with (cell_dir / f"{stem}.json").open("w") as fp:
                         json.dump(payload, fp, indent=2, default=str)
                     if want_mp4:
-                        fps = int(cfg.get("static_camera", {}).get("fps", 25))
+                        fps = int(cfg["static_camera"]["fps"])
                         video_path = cell_dir / f"{stem}.mp4"
                         write_debug_mp4(
                             ep, video_path, fps=fps, gates=gates_from_state_machine(sm)

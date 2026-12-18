@@ -198,9 +198,9 @@ def z_top_from_wrist_depth(
 
 def wrist_intrinsics(cfg: dict) -> tuple[float, float, float]:
     """(f_px, cx, cy) of the wrist camera from ``wrist_camera`` (square pixels)."""
-    wc = cfg.get("wrist_camera") or {}
-    w, h = int(wc.get("width", 480)), int(wc.get("height", 360))
-    f_px = float(wc.get("focal_length", 2.3)) / float(wc.get("horizontal_aperture", 4.6)) * w
+    wc = cfg["wrist_camera"]
+    w, h = int(wc["width"]), int(wc["height"])
+    f_px = float(wc["focal_length"]) / float(wc["horizontal_aperture"]) * w
     return f_px, w / 2.0, h / 2.0
 
 
@@ -362,32 +362,19 @@ class ZLatch:
         ``insert_m`` starts as a placeholder; the expert overwrites it each
         episode with mesh half-height so top − insert ≈ object centre.
         """
-        ch = cfg.get("claim_height") if isinstance(cfg, dict) else None
-        ch = ch if isinstance(ch, dict) else {}
-        sm = cfg.get("state_machine_params") if isinstance(cfg, dict) else None
-        sm = sm if isinstance(sm, dict) else {}
-        scene = cfg.get("scene") if isinstance(cfg, dict) else None
-        scene = scene if isinstance(scene, dict) else {}
+        ch = cfg["claim_height"]
+        scene = cfg["scene"]
+        # Placeholder; the expert sets the real table Z per episode (set_object_half_height).
         z_table = float(scene.get("table_height", 0.0) or 0.0)
-        # Prefer scene object_radius as the pre-episode half-height guess.
-        half_guess = float(scene.get("object_radius") or DEFAULT_INSERT_M)
+        # Scene object_radius = the pre-episode half-height guess.
+        half_guess = float(scene["object_radius"])
         return cls(
             insert_m=half_guess,
-            clear_m=float(ch.get("table_clear_m", sm.get("table_clear_m", DEFAULT_CLEAR_M))),
+            clear_m=float(ch["table_clear_m"]),
             z_table=z_table,
-            latch_lo_m=float(
-                ch.get(
-                    "stop_trusting_depth_below_m",
-                    ch.get("latch_lo_m", DEFAULT_LATCH_LO_M),
-                )
-            ),
-            latch_hi_m=float(
-                ch.get(
-                    "use_depth_below_m",
-                    ch.get("latch_hi_m", DEFAULT_LATCH_HI_M),
-                )
-            ),
-            z_slack_m=float(ch.get("z_slack_m", sm.get("z_slack_m", DEFAULT_Z_SLACK_M))),
+            latch_lo_m=float(ch["stop_trusting_depth_below_m"]),
+            latch_hi_m=float(ch["use_depth_below_m"]),
+            z_slack_m=float(ch["z_slack_m"]),
             max_samples=int(ch.get("max_samples", DEFAULT_MAX_SAMPLES)),
         )
 

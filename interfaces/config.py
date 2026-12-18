@@ -97,15 +97,13 @@ def policy_look_ahead_s(
     """Policy look-ahead Δ (s) from ``state_machine_params.policy_look_ahead_s``.
 
     Δ = how many seconds ahead we point the policy. Collect, train, and eval
-    must all read it from here, or the numbers will not match.
+    must all read it from here, or the numbers will not match. Required: a
+    missing key raises KeyError (no fallback to ``max_aim_ahead_s``).
     """
     # Pass an already-loaded cfg to skip re-reading the file.
     if cfg is None:
         cfg = load_yaml(path or DEFAULT_SIM_CFG)
-    sm = cfg["state_machine_params"]
-    if "policy_look_ahead_s" in sm:
-        return float(sm["policy_look_ahead_s"])
-    return float(sm["max_aim_ahead_s"])
+    return float(cfg["state_machine_params"]["policy_look_ahead_s"])
 
 
 def gripper_limits(
@@ -138,27 +136,26 @@ def policy_aug_defaults(
     return {
         "delta_min": delta,
         "delta_max": delta,
-        "pos_noise_std": float(pol.get("pos_noise_std", 0.015)),
-        "vel_noise_std": float(pol.get("vel_noise_std", 0.03)),
-        "ee_noise_std": float(pol.get("ee_noise_std", 0.0)),
+        "pos_noise_std": float(pol["pos_noise_std"]),
+        "vel_noise_std": float(pol["vel_noise_std"]),
+        "ee_noise_std": float(pol["ee_noise_std"]),
     }
 
 
 def policy_train_defaults(policy_path: str | Path | None = None) -> dict[str, Any]:
     """Run length / batch / lr / log+val knobs from ``smolvla.yaml``.
 
-    CLI flags override these when set. Missing keys fall back to the same
-    numbers the trainer used to hard-code.
+    CLI flags override these when set. Every key is required (KeyError if missing).
     """
     pol = load_yaml(policy_path or DEFAULT_POLICY_CFG)
     return {
-        "pretrained": str(pol.get("pretrained", "lerobot/smolvla_base")),
-        "steps": int(pol.get("steps", 20000)),
-        "batch_size": int(pol.get("batch_size", 8)),
-        "lr": float(pol.get("lr", 1.0e-4)),
-        "log_every": int(pol.get("log_every", 50)),
-        "eval_every": int(pol.get("eval_every", 100)),
-        "val_fraction": float(pol.get("val_fraction", 0.05)),
-        "chunk_size": int(pol.get("chunk_size", 25)),
-        "n_action_steps": int(pol.get("n_action_steps", 10)),
+        "pretrained": str(pol["pretrained"]),
+        "steps": int(pol["steps"]),
+        "batch_size": int(pol["batch_size"]),
+        "lr": float(pol["lr"]),
+        "log_every": int(pol["log_every"]),
+        "eval_every": int(pol["eval_every"]),
+        "val_fraction": float(pol["val_fraction"]),
+        "chunk_size": int(pol["chunk_size"]),
+        "n_action_steps": int(pol["n_action_steps"]),
     }

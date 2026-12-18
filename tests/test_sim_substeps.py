@@ -19,9 +19,10 @@ def _cfg(n=None) -> dict:
     return {"sim": sim}
 
 
-def test_physics_substeps_reads_knob_and_defaults_to_one():
+def test_physics_substeps_reads_knob_and_requires_it():
     assert physics_substeps(_cfg(4)) == 4
-    assert physics_substeps(_cfg()) == 1
+    with pytest.raises(KeyError):
+        physics_substeps(_cfg())
     with pytest.raises(ValueError):
         physics_substeps(_cfg(0))
 

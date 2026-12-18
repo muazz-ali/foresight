@@ -58,9 +58,9 @@ def kinematic_forecast(
 def physics_substeps(cfg: dict) -> int:
     """How many physics steps to run per control step.
 
-    Reads ``sim.physics_substeps`` (1 if the key is missing).
+    Reads ``sim.physics_substeps`` (required: KeyError if missing).
     """
-    n = int((cfg.get("sim") or {}).get("physics_substeps", 1))
+    n = int(cfg["sim"]["physics_substeps"])
     if n < 1:
         raise ValueError(f"sim.physics_substeps must be >= 1, got {n}")
     return n

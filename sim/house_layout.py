@@ -517,8 +517,6 @@ def sample_episode_container_xy(
 
 
 # ------------------------------- throw sampler -----------------------------
-# Categories laid on their side so cylinders can roll (DynamicVLA-style tip).
-ROLL_TIP_CATEGORIES = frozenset({"can", "bottle", "cup", "beer", "fcan"})
 
 
 def tip_on_side_quat_wxyz(vel_xy, rng: np.random.Generator) -> np.ndarray:
@@ -861,7 +859,7 @@ def sample_light(
     rng: np.random.Generator,
     camera_pos=(1.2, 0.0, 0.70),
     *,
-    lighting: dict | None = None,
+    lighting: dict,
 ) -> dict:
     """Distant-light knobs in DynamicVLA style, keyed to our third-person cam.
 
@@ -870,12 +868,11 @@ def sample_light(
     ``static_cam`` (never between the camera and the table), so the main view
     is lit from the camera side — matches a real third-person rig.
     """
-    lighting = lighting or {}
-    temp_lo, temp_hi = lighting.get("temperature", [4000, 8000])
-    inten_lo, inten_hi = lighting.get("intensity", [150, 750])
-    back_lo, back_hi = lighting.get("behind_m", [3.0, 12.0])
-    up_lo, up_hi = lighting.get("above_m", [2.0, 15.0])
-    side_lo, side_hi = lighting.get("side_m", [-2.0, 2.0])
+    temp_lo, temp_hi = lighting["temperature"]
+    inten_lo, inten_hi = lighting["intensity"]
+    back_lo, back_hi = lighting["behind_m"]
+    up_lo, up_hi = lighting["above_m"]
+    side_lo, side_hi = lighting["side_m"]
 
     cam = np.asarray(camera_pos, dtype=float).reshape(3)
     # Horizontal "away from table through the camera" axis (+X for our rig).

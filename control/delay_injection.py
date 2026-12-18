@@ -68,27 +68,17 @@ class DelayInjection:
 
     @classmethod
     def from_cfg(cls, cfg: dict[str, Any], *, seed: int = 0) -> DelayInjection:
-        """Build from folded ``claim_timing`` (after load_yaml) or ``sim`` fallbacks.
+        """Build from folded ``claim_timing`` (after load_yaml).
 
-        Reads ``min_delta_delay_s`` / ``max_delta_delay_s`` / ``eval_delta_s``.
-        Jitter defaults to 0 (no extra noise on reported Δ).
+        Requires ``min_delta_delay_s`` / ``max_delta_delay_s`` / ``eval_delta_s``.
+        Jitter is 0 here (no extra noise on reported Δ); A2/A6 set it directly.
         """
-        ct = cfg.get("claim_timing") if isinstance(cfg, dict) else None
-        ct = ct if isinstance(ct, dict) else {}
-        sim = cfg.get("sim") if isinstance(cfg, dict) else None
-        sim = sim if isinstance(sim, dict) else {}
-        jitter = float(ct.get("delta_jitter_s", 0.0) or 0.0)
-        tmin = ct.get("min_delta_delay_s", None)
-        if tmin is None:
-            tmin = 0.0
-        tmax = ct.get("max_delta_delay_s", None)
-        if tmax is None:
-            tmax = 0.200
-        ed = ct.get("eval_delta_s", None)
-        if ed is None:
-            ed = float(sim.get("inject_latency_s", 0.0) or 0.0)
+        ct = cfg["claim_timing"]
+        tmin = ct["min_delta_delay_s"]
+        tmax = ct["max_delta_delay_s"]
+        ed = ct["eval_delta_s"]
         return cls(
-            jitter_std_s=float(jitter),
+            jitter_std_s=0.0,
             train_delta_min_s=float(tmin),
             train_delta_max_s=float(tmax),
             eval_delta_s=float(ed),

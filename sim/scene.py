@@ -5,8 +5,8 @@ Owns: Franka Panda + house USD table + one rigid object
 
 Throw mode: house USD, scripted XY coast, miss = leave table footprint.
 
-Grasp (``scene.use_weld_grasp``): default = real PhysX (fingers close, no weld;
-object is scripted until the expert closes, then free). Optional weld override.
+Grasp: real PhysX (fingers close; object is scripted until the expert
+closes, then free).
 
 Meshes (object + container USDs + house) are fixed for the process lifetime
 (plan 2A). Diversify across workers / restarts via asset_seed.
@@ -338,17 +338,9 @@ class Phase0Scene:
         self._house_meta: dict[str, Any] = {}
         self._play_layout = None
         self._table_box: tuple[np.ndarray, np.ndarray] | None = None  # table XY footprint
-        # Weld = optional scripted glue. Default = real PhysX grasp.
-        self._weld = bool(sc.get("use_weld_grasp", False))
         # Bowl episode XY knobs (needed before house layout builds the X clip).
-        # New names in collect.yaml; keep old keys as one-release fallbacks.
-        self._container_x_jitter_m = float(
-            sc.get(
-                "container_randomize_x_position",
-                sc.get("container_x_jitter_m", 0.20),
-            )
-        )
-        self._container_randomize_side = bool(sc.get("container_randomize_side", True))
+        self._container_x_jitter_m = float(_require(cfg, "scene", "container_randomize_x_position"))
+        self._container_randomize_side = bool(_require(cfg, "scene", "container_randomize_side"))
         self._play_xy_bounds_base: tuple[tuple[float, float], tuple[float, float]] | None = None
 
         # One seeded rng for house + mesh choice (same asset_seed → same world).
@@ -367,17 +359,12 @@ class Phase0Scene:
         robot_cfg.prim_path = "/World/Robot"
         # Base sits at the table-edge anchor (house is moved so that anchor = origin).
         robot_cfg.init_state.pos = (0.0, 0.0, 0.0)
-        # Optional PD override (s1003: hand hunted on a smooth aim → more damping).
-        robot_yaml = cfg.get("robot") if isinstance(cfg.get("robot"), dict) else {}
-        stiff = robot_yaml.get("arm_joint_stiffness")
-        damp = robot_yaml.get("arm_joint_damping")
-        if stiff is not None or damp is not None:
-            for name in ("panda_shoulder", "panda_forearm"):
-                act = robot_cfg.actuators[name]
-                if stiff is not None:
-                    act.stiffness = float(stiff)
-                if damp is not None:
-                    act.damping = float(damp)
+        # PD override (s1003: hand hunted on a smooth aim → more damping).
+        stiff = float(_require(cfg, "robot", "arm_joint_stiffness"))
+        damp = float(_require(cfg, "robot", "arm_joint_damping"))
+        for name in ("panda_shoulder", "panda_forearm"):
+            robot_cfg.actuators[name].stiffness = stiff
+            robot_cfg.actuators[name].damping = damp
         self.robot = Articulation(robot_cfg)
 
         self._object_dir = Path(_require(cfg, "paths", "object_dir"))
@@ -402,35 +389,31 @@ class Phase0Scene:
             (float(ctr_clip[0][0]), float(ctr_clip[0][1])),
             (float(ctr_clip[1][0]), float(ctr_clip[1][1])),
         )
-        self._attach_z_offset_max = float(_require(cfg, "scene", "attach_z_offset_max"))
         from sim.asset_filters import merge_exclude_names
 
-        sc = cfg.get("scene", {}) if isinstance(cfg.get("scene"), dict) else {}
+        sc = _require(cfg, "scene")
         # 1 = claim throw (default). 2 = static multi-cube language mode.
         self._mode = int(sc.get("mode", 1))
         # Name bans: legacy usd_exclude + per-role lists (tomato, plate, …).
         self._usd_exclude_objects = merge_exclude_names(
-            sc.get("usd_exclude"), sc.get("exclude_usd_objects")
+            sc.get("usd_exclude"), sc["exclude_usd_objects"]
         )
         self._usd_exclude_containers = merge_exclude_names(
-            sc.get("usd_exclude"), sc.get("exclude_usd_containers")
+            sc.get("usd_exclude"), sc["exclude_usd_containers"]
         )
         # Franka open width ≈ 2 * gripper_open (each finger). Leave a small margin.
-        grip_open = float(_require(cfg, "robot", "gripper_open"))
-        self._max_object_width_m = float(
-            sc.get("max_object_width_m", max(0.0, 2.0 * grip_open - 0.005))
-        )
-        self._min_container_clearance_m = float(sc.get("min_container_clearance_m", 0.01))
-        self._min_container_xy_margin_m = float(sc.get("min_container_xy_margin_m", 0.01))
+        self._max_object_width_m = float(sc["max_object_width_m"])
+        self._min_container_clearance_m = float(sc["min_container_clearance_m"])
+        self._min_container_xy_margin_m = float(sc["min_container_xy_margin_m"])
         # Closed fingers must fit across the container (they open along world Y).
         self._container_finger_clearance_m = float(
-            sc.get("min_container_finger_clearance_m", 0.0)
+            sc["min_container_finger_clearance_m"]
         )
         self._open_container_categories = {
-            str(c).lower() for c in (sc.get("open_container_categories") or [])
+            str(c).lower() for c in sc["open_container_categories"]
         }
-        self._robot_base_keepout_m = float(sc.get("robot_base_keepout_m", 0.12))
-        self._ee_table_margin_m = float(sc.get("ee_table_margin_m", 0.02))
+        self._robot_base_keepout_m = float(sc["robot_base_keepout_m"])
+        self._ee_table_margin_m = float(sc["ee_table_margin_m"])
         self._object_usds: list[Path] = []
         self._active_usd: Path | None = None
         self._object_size: np.ndarray | None = None
@@ -518,17 +501,15 @@ class Phase0Scene:
                 pos=np.array([0.50, 0.0, z0]),
                 lin_vel=np.zeros(3),
                 mass=float(_require(cfg, "scene", "object_mass")),
-                # Weld mode: kinematic body, motion is ours (pose write). Physics grasp:
-                # dynamic body; we still write the pose (velocity 0, so PhysX does not add
+                # Dynamic body; we still write the pose (velocity 0, so PhysX does not add
                 # a second v·dt) until the expert closes, then PhysX owns it.
-                kinematic=self._weld,
+                kinematic=False,
                 primitive_sphere=self._use_primitive,
             )
 
-            if not self._weld:
-                bind_grip_material(
-                    "/World/Object", float(_require(cfg, "scene", "object_friction"))
-                )
+            bind_grip_material(
+                "/World/Object", float(_require(cfg, "scene", "object_friction"))
+            )
         else:
             z0 = self._table_z + self._object_half_height
             self.object = self._make_rigid(
@@ -537,7 +518,7 @@ class Phase0Scene:
                 pos=np.array([0.50, 0.0, z0]),
                 lin_vel=np.zeros(3),
                 mass=float(_require(cfg, "scene", "object_mass")),
-                kinematic=self._weld,
+                kinematic=False,
                 primitive_sphere=True,
             )
 
@@ -583,20 +564,11 @@ class Phase0Scene:
             ctr_cats = list(self._container_categories)
             long_cats = {
                 str(c).lower()
-                for c in (
-                    sc.get("long_objects")
-                    or sc.get("long_object_categories")
-                    or ["beer", "bottle"]
-                )
+                for c in sc["long_objects"]
             }
             long_ctr_cats = [
                 str(c)
-                for c in (
-                    sc.get("long_objects_container")
-                    or sc.get("long_object_container_categories")
-                    or sc.get("container_categories_for_long_objects")
-                    or ["box"]
-                )
+                for c in sc["long_objects_container"]
             ]
             need_long_box = False
             if self._mode == 2:
@@ -606,8 +578,8 @@ class Phase0Scene:
             min_long_xy = None
             if need_long_box and long_ctr_cats:
                 ctr_cats = long_ctr_cats
-                # Default: ~24×12 cm box family (box00–box05 style). Seed picks one.
-                raw_min = sc.get("long_object_container_min_xy_m", [0.24, 0.12])
+                # ~24×12 cm box family (box00–box05 style). Seed picks one.
+                raw_min = sc["long_object_container_min_xy_m"]
                 min_long_xy = (float(raw_min[0]), float(raw_min[1]))
                 logger.info(
                     "Long object in pool %s → container categories %s  min_xy=%s m",
@@ -723,34 +695,28 @@ class Phase0Scene:
             command_type="pose", use_relative_mode=False, ik_method="dls"
         )
         self.ik = DifferentialIKController(ik_cfg, num_envs=1, device=self.robot.device)
-        # Velocity feedforward gain K (1/s). 0 = absolute pose only.
-        # See set_ee_target: v_cmd = v + K·(p* − p), IK aims at p + v_cmd/K.
-        robot_cfg = cfg.get("robot") or {}
-        self._diffik_ff_k = float(robot_cfg.get("diffik_ff_gain", 0.0))
-        # Joint velocity feedforward (replaces the v/K position lead when on).
+        robot_cfg = _require(cfg, "robot")
+        # Joint velocity feedforward (off = absolute-pose DiffIK).
         # The drive is τ = k(q* − q) + d(q̇* − q̇). With q̇* = 0 the damping brakes
         # every moving joint → the hand trails by d/k = 200 ms. Here q̇* = J⁺·v̂
         # and q* ramps by q̇*·dt_phys every substep (to the substep END: PhysX
         # implicit drives solve for the end of the substep), so a held per-tick
         # setpoint no longer costs half a control step either. Probe
         # (scratch probe_lag_variants, Oct 28): 30 cm/s trail −7.9 → +0.2 mm.
-        self._joint_vel_ff = bool(robot_cfg.get("joint_velocity_ff", False))
+        self._joint_vel_ff = bool(robot_cfg["joint_velocity_ff"])
         self._ramp_q0: torch.Tensor | None = None  # arm q* at the start of the tick
         self._ramp_qd: torch.Tensor | None = None  # arm q̇* (refreshed every substep)
         self._ramp_v = np.zeros(3)  # TCP velocity (world) the ramp follows this tick
         # Spawn filter (reset_episode): re-draw throws whose ride needs j7 within
         # this many rad of a limit. 0 = off.
-        scene_cfg = cfg.get("scene", {}) if isinstance(cfg.get("scene"), dict) else {}
-        self._spawn_j7_margin = float(scene_cfg.get("spawn_j7_margin_rad", 0.0))
-        self._spawn_max_redraws = int(scene_cfg.get("spawn_max_redraws", 20))
+        self._spawn_j7_margin = float(_require(cfg, "scene", "spawn_j7_margin_rad"))
+        self._spawn_max_redraws = int(_require(cfg, "scene", "spawn_max_redraws"))
         self._spawn_redraws, self._last_ride_j7_margin = 0, None
 
-        # Three object velocities on purpose:
+        # Two object velocities on purpose:
         #   _obj_velocity  — live speed that drives the coast
-        #   _obj_speed_cmd — same speed latched, so a grab/release does not lose it
         #   _obj_vel_obs   — measured after the step; what logs and the policy see
         self._obj_velocity = np.zeros(3, dtype=np.float64)
-        self._obj_speed_cmd = np.zeros(3, dtype=np.float64)
         # Observed velocity after the last physics step (FD of root pose, or
         # root_lin_vel_w). Commanded motion speed stays in ``_obj_velocity``.
         self._obj_vel_obs = np.zeros(3, dtype=np.float64)
@@ -775,15 +741,9 @@ class Phase0Scene:
         self._last_capture_t0 = 0.0
         self._gripper_open = float(_require(cfg, "robot", "gripper_open"))
         self._gripper_close = float(_require(cfg, "robot", "gripper_close"))
-        # Last commanded open∈[0,1]. Attach grasp snaps fingers to this (no squeeze).
+        # Last commanded open∈[0,1].
         self._last_gripper_open = 1.0
         self._meta: dict[str, Any] = {}
-        self._attached = False
-        self._attach_offset = np.zeros(3, dtype=np.float64)
-        # Attach = scripted "weld" of object to hand. Freeze = pin the object in
-        # place after it is dropped in the box so nothing can knock it around.
-        self._freeze_pose: tuple[np.ndarray, np.ndarray] | None = None
-        self._was_frozen = False
 
     def _setup_house_world(self, cfg: dict, asset_rng: np.random.Generator) -> None:
         """Load a random house, put the robot at a free table edge, set play bounds.
@@ -873,11 +833,11 @@ class Phase0Scene:
         light = sample_light(
             asset_rng,
             static["position"],
-            lighting=cfg.get("lighting"),
+            lighting=_require(cfg, "lighting"),
         )
         # Soft fill + one hard distant light (DynamicVLA-style diversity).
         dome = sim_utils.DomeLightCfg(
-            intensity=350.0,
+            intensity=float(_require(cfg, "lighting", "dome_intensity")),
             enable_color_temperature=True,
             color_temperature=6500.0,
         )
@@ -1171,9 +1131,7 @@ class Phase0Scene:
         assert self._object_size is not None
         tip_set = set(self._mode2_tip_cats)
         if not tip_set:
-            sc = self.cfg.get("scene", {}) if isinstance(self.cfg.get("scene"), dict) else {}
-            tip_raw = sc.get("tip_roll_categories") or []
-            tip_set = {str(c).lower() for c in tip_raw}
+            tip_set = {str(c).lower() for c in _require(self.cfg, "scene", "tip_roll_categories")}
         cat = (
             self._active_usd.parent.name.lower()
             if self._active_usd is not None
@@ -1234,8 +1192,7 @@ class Phase0Scene:
         from sim.state_machine_logs import fmt_size_cm
         from sim.usd_bbox import usd_visual_collision_boxes
 
-        sc = cfg.get("scene", {}) if isinstance(cfg.get("scene"), dict) else {}
-        tip_raw = sc.get("tip_roll_categories") or []
+        tip_raw = _require(cfg, "scene", "tip_roll_categories")
         self._mode2_tip_cats = {str(c).lower() for c in tip_raw}
 
         if self._usd_exclude_objects:
@@ -1273,18 +1230,17 @@ class Phase0Scene:
                 )
             half_h = half_height_from_size(size)
             prim = f"/World/Object_{cat}"
-            # Physics grasp on target: non-weld → dynamic body; distractors stay kinematic.
+            # Dynamic bodies (physics grasp); distractors are pinned by pose writes.
             body = self._make_rigid(
                 prim_path=prim,
                 usd_path=usd,
                 pos=np.array([0.45 + 0.08 * i, 0.0, self._table_z + half_h]),
                 lin_vel=np.zeros(3),
                 mass=mass,
-                kinematic=bool(self._weld),
+                kinematic=False,
                 primitive_sphere=False,
             )
-            if not self._weld:
-                bind_grip_material(prim, friction)
+            bind_grip_material(prim, friction)
             self._mode2_cubes[cat] = body
             self._mode2_usd[cat] = usd
             self._mode2_size[cat] = size
@@ -1366,7 +1322,7 @@ class Phase0Scene:
         from sim.mode2_layout import randomize as mode2_randomize
 
         rng = np.random.default_rng(int(seed))
-        sc = self.cfg.get("scene", {}) if isinstance(self.cfg.get("scene"), dict) else {}
+        sc = _require(self.cfg, "scene")
         upright = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
 
         # Bowl first (X jitter + left/right), then place objects around it.
@@ -1390,7 +1346,7 @@ class Phase0Scene:
         force = getattr(self, "_mode2_force_target", None)
         force = str(force) if force is not None else None
         speed = float(speed)
-        horizon = float(sc.get("mode2_motion_horizon_s", 1.5))
+        horizon = float(sc["mode2_motion_horizon_s"])
         ctr_xy = None if self.container is None else self._container_pos[:2]
         # Catch box = play band with X capped inside reach (play band runs to the table rim).
         (bx0, bx1), (by0, by1) = self._xy_bounds
@@ -1402,7 +1358,7 @@ class Phase0Scene:
         heading = np.zeros(2, dtype=np.float64)
         layout = None
         n_redraw = 0
-        for attempt in range(int(sc.get("mode2_max_layout_redraws", 40))):
+        for attempt in range(int(sc["mode2_max_layout_redraws"])):
             layout = mode2_randomize(
                 seed=int(seed) + 7919 * attempt,
                 xy_bounds=self._xy_bounds,
@@ -1411,12 +1367,12 @@ class Phase0Scene:
                 spawn_pad=float(self._spawn_xy_pad),
                 container_xy=ctr_xy,
                 colors=tuple(self._categories),
-                n_on_table=int(sc.get("mode2_n_on_table", 2)),
+                n_on_table=int(sc["mode2_n_on_table"]),
                 must_include=force,
-                min_separation_m=float(sc.get("mode2_min_separation_m", 0.12)),
-                container_clearance_m=float(sc.get("mode2_container_clearance_m", 0.15)),
-                max_tries=int(sc.get("mode2_max_place_tries", 160)),
-                look_alike=bool(sc.get("mode2_look_alike", True)),
+                min_separation_m=float(sc["mode2_min_separation_m"]),
+                container_clearance_m=float(sc["mode2_container_clearance_m"]),
+                max_tries=int(sc["mode2_max_place_tries"]),
+                look_alike=bool(sc["mode2_look_alike"]),
             )
             tgt = str(layout["target_color"])
             others = [layout["poses"][c][:2] for c in layout["on_table"] if c != tgt]
@@ -1427,9 +1383,9 @@ class Phase0Scene:
                 horizon_s=horizon,
                 xy_bounds=self._xy_bounds,
                 obstacles_xy=others,
-                clearance_m=float(sc.get("mode2_path_clearance_m", 0.10)),
+                clearance_m=float(sc["mode2_path_clearance_m"]),
                 container_xy=ctr_xy,
-                container_clearance_m=float(sc.get("mode2_container_clearance_m", 0.15)),
+                container_clearance_m=float(sc["mode2_container_clearance_m"]),
                 edge_pad_m=float(self._spawn_xy_pad),
                 reach_bounds=reach_bounds,
                 reach_from_s=reach_from_s,
@@ -1519,8 +1475,8 @@ class Phase0Scene:
         self._obj_kinematic = True
         self._phys_free = False
         self._obj_velocity = np.zeros(3, dtype=np.float64)
-        self._coast_pos = None if self._weld else root_tgt.copy()
-        self._coast_quat = None if self._weld else target_quat.copy()
+        self._coast_pos = root_tgt.copy()
+        self._coast_quat = target_quat.copy()
         self.off_table = False
         self.abort_reason = None
 
@@ -1530,11 +1486,9 @@ class Phase0Scene:
 
         # Arm the coast from the commanded spawn, as the throw does (0 = still).
         self._obj_velocity = lin_vel.copy()
-        self._obj_speed_cmd = lin_vel.copy()
         self._obj_vel_obs = lin_vel.copy()
-        if not self._weld:
-            self._coast_pos = root_tgt.copy()
-            self._write_object_pose(root_tgt, target_quat, np.zeros(3))
+        self._coast_pos = root_tgt.copy()
+        self._write_object_pose(root_tgt, target_quat, np.zeros(3))
         self._pin_mode2_distractors()
         self._prev_obj_pos = (
             self.object.data.root_pos_w[0].detach().cpu().numpy().astype(np.float64)
@@ -1543,10 +1497,6 @@ class Phase0Scene:
         self._phys_free = False
         self.off_table = False
         self.abort_reason = None
-        self._attached = False
-        self._attach_offset = np.zeros(3, dtype=np.float64)
-        self._freeze_pose = None
-        self._was_frozen = False
         self._sim_time = 0.0
         self._last_capture_t0 = 0.0
         self._last_gripper_open = 1.0
@@ -1606,7 +1556,7 @@ class Phase0Scene:
             "spawn_redraws": 0,
             "ride_j7_margin_rad": None,
             "init_quat_wxyz": target_quat.tolist(),
-            "grasp_mode": "weld" if self._weld else "physics",
+            "grasp_mode": "physics",
             **self._house_meta,
         }
         return dict(self._meta)
@@ -1627,15 +1577,14 @@ class Phase0Scene:
 
         speed = float(speed)
         pad = self._spawn_xy_pad
-        sc = self.cfg.get("scene", {}) if isinstance(self.cfg.get("scene"), dict) else {}
-        throw_r = float(sc.get("throw_randomness", 1.0))
+        sc = _require(self.cfg, "scene")
+        throw_r = float(sc["throw_randomness"])
 
         # Bowl first (±X + left/right) so the throw band clears this episode's side.
         self._randomize_episode_container(rng)
 
         # Throw: always +X → −X (toward robot). randomness only spreads the Y angle.
         from sim.house_layout import (
-            ROLL_TIP_CATEGORIES,
             sample_throw,
             sit_half_height_m,
             tip_on_side_quat_wxyz,
@@ -1656,12 +1605,7 @@ class Phase0Scene:
             # Tip cans/bottles/cups on their side so they can roll (not upright slide).
             # Empty tip_roll_categories → never tip (physics grasp cannot reach the
             # low center of a side-lying can; see phase0_cfg comment).
-            tip_cats = sc.get("tip_roll_categories")
-            tip_set = (
-                {str(c).lower() for c in tip_cats}
-                if tip_cats is not None
-                else set(ROLL_TIP_CATEGORIES)
-            )
+            tip_set = {str(c).lower() for c in sc["tip_roll_categories"]}
             cat = (
                 "primitive"
                 if self._use_primitive
@@ -1712,8 +1656,7 @@ class Phase0Scene:
             pos[1] = float(np.clip(pos[1], by0, by1))
             # Cap spawn inside arm reach. Long tables put the far rim at ~1.5 m
             # (smoke i14); DiffIK never meets the object before the catch-box exit.
-            robot_cfg = self.cfg.get("robot", {}) if isinstance(self.cfg.get("robot"), dict) else {}
-            max_reach = float(robot_cfg.get("max_reach_dist", 0.85))
+            max_reach = float(_require(self.cfg, "robot", "max_reach_dist"))
             reach_spawn_cap = max(float(bx0) + 0.05, float(max_reach) - 0.05)
             if float(pos[0]) > reach_spawn_cap:
                 pos[0] = reach_spawn_cap
@@ -1747,9 +1690,7 @@ class Phase0Scene:
         root = torch.zeros((1, 13), device=self.robot.device, dtype=torch.float32)
         root[0, 0:3] = torch.tensor(pos, device=self.robot.device)
         root[0, 3:7] = torch.tensor(quat, device=self.robot.device)
-        # Dynamic body must start at rest in PhysX (we coast it by pose); kinematic keeps lin_vel.
-        if self._weld:
-            root[0, 7:10] = torch.tensor(lin_vel, device=self.robot.device)
+        # Dynamic body must start at rest in PhysX (we coast it by pose).
         self.object.write_root_state_to_sim(root)
         self.object.write_data_to_sim()
 
@@ -1776,8 +1717,8 @@ class Phase0Scene:
         self._obj_kinematic = True
         self._phys_free = False
         self._obj_velocity = np.zeros(3, dtype=np.float64)
-        self._coast_pos = None if self._weld else pos.copy()
-        self._coast_quat = None if self._weld else np.asarray(quat, dtype=np.float64).copy()
+        self._coast_pos = pos.copy()
+        self._coast_quat = np.asarray(quat, dtype=np.float64).copy()
         self.off_table = False
         self.abort_reason = None
 
@@ -1788,20 +1729,14 @@ class Phase0Scene:
 
         # Arm the throw from the commanded spawn (ignore any settle jitter).
         self._obj_velocity = lin_vel.copy()
-        self._obj_speed_cmd = lin_vel.copy()
         self._obj_vel_obs = lin_vel.copy()
-        if not self._weld:
-            self._coast_pos = pos.copy()
-            self._write_object_pose(pos, quat, np.zeros(3))
+        self._coast_pos = pos.copy()
+        self._write_object_pose(pos, quat, np.zeros(3))
         self._prev_obj_pos = pos.copy()
         self._obj_kinematic = True
         self._phys_free = False
         self.off_table = False
         self.abort_reason = None
-        self._attached = False
-        self._attach_offset = np.zeros(3, dtype=np.float64)
-        self._freeze_pose: tuple[np.ndarray, np.ndarray] | None = None
-        self._was_frozen = False
         self._sim_time = 0.0
         self._last_capture_t0 = 0.0
         self._last_gripper_open = 1.0
@@ -1841,7 +1776,7 @@ class Phase0Scene:
             "spawn_redraws": int(self._spawn_redraws),
             "ride_j7_margin_rad": self._last_ride_j7_margin,
             "init_quat_wxyz": quat.tolist(),
-            "grasp_mode": "weld" if self._weld else "physics",
+            "grasp_mode": "physics",
             **self._house_meta,
         }
         return dict(self._meta)
@@ -1929,37 +1864,20 @@ class Phase0Scene:
 
         Expert / w_pre / z_grasp aim at the collider centre, not the USD origin
         (audit: some meshes have origin≠centre by >1 mm).
-        After place the object is pinned, so we report zero speed.
         """
-        if self._was_frozen and self._freeze_pose is not None and not self._attached:
-            pos = self._object_centre_world(self._freeze_pose[0])
-            vel = np.zeros(3, dtype=np.float64)
-        else:
-            root = self.object.data.root_pos_w[0].detach().cpu().numpy().astype(np.float64)
-            pos = self._object_centre_world(root)
-            # Post-step pose FD. With kinematic_enabled, this should match the
-            # scripted coast command (constant velocity). Offset is constant →
-            # centre velocity = root velocity.
-            vel = self._obj_vel_obs.copy()
+        root = self.object.data.root_pos_w[0].detach().cpu().numpy().astype(np.float64)
+        pos = self._object_centre_world(root)
+        # Post-step pose FD. Matches the scripted coast command (constant
+        # velocity). Offset is constant → centre velocity = root velocity.
+        vel = self._obj_vel_obs.copy()
         return oracle_from_gt(pos, vel, timestamp=self._sim_time, valid=True)
 
     def _refresh_object_vel_obs(self) -> None:
         """Measure object speed from how far it moved this step.
 
         Why: logs and the policy should see the speed that really happened.
-
-        While attached, force zeros so EE teleports do not spike logged velocity.
-        Still refresh ``_prev_obj_pos`` so release does not FD-spike either.
         """
-        if self._was_frozen and self._freeze_pose is not None and not self._attached:
-            self._obj_vel_obs = np.zeros(3, dtype=np.float64)
-            self._prev_obj_pos = self._freeze_pose[0].copy()
-            return
         pos = self.object.data.root_pos_w[0].detach().cpu().numpy().astype(np.float64)
-        if self._attached:
-            self._obj_vel_obs = np.zeros(3, dtype=np.float64)
-            self._prev_obj_pos = pos.copy()
-            return
         if self._prev_obj_pos is not None and self.dt > 0.0:
             self._obj_vel_obs = (pos - self._prev_obj_pos) / float(self.dt)
         else:
@@ -1979,11 +1897,9 @@ class Phase0Scene:
         Same math as ``conditioning_vector`` / ``ObjectState.predict``.
 
         Coast stays in ``kinematic_advance`` (world motion), not in this predictor.
-        When welded to the EE or free in PhysX, return now.
+        When free in PhysX, return now.
         """
         now = self.get_object_state()
-        if self._attached:
-            return now
         if not self._obj_kinematic or self._phys_free:
             return now
         return now.predict(float(delta))
@@ -2009,25 +1925,6 @@ class Phase0Scene:
         g = float(np.clip(gripper_open, 0.0, 1.0))
         return self._gripper_close + g * (self._gripper_open - self._gripper_close)
 
-    def _snap_fingers(self, gripper_open: float) -> None:
-        """Teleport finger joints to the command.
-
-        Grasp is attach/weld, not contact squeeze — PD alone stalls ~0.03 m open
-        against the object, so eval's finger-width read never saw ``closed``.
-        """
-        finger = self._finger_width(gripper_open)
-        n = len(self._finger_idx)
-        pos = torch.full(
-            (1, n), finger, device=self.robot.device, dtype=torch.float32
-        )
-        vel = torch.zeros((1, n), device=self.robot.device, dtype=torch.float32)
-        self.robot.write_joint_position_to_sim(pos, joint_ids=self._finger_idx)
-        self.robot.write_joint_velocity_to_sim(vel, joint_ids=self._finger_idx)
-        target = self.robot.data.joint_pos_target.clone()
-        for fi in self._finger_idx:
-            target[0, fi] = finger
-        self.robot.set_joint_position_target(target)
-
     @property
     def last_capture_t0(self) -> float:
         """Sim time when the latest camera frames were captured (Step 1 stamp)."""
@@ -2048,11 +1945,6 @@ class Phase0Scene:
     def get_image_packet(self) -> tuple[dict[str, np.ndarray], float]:
         """RGB frames plus their capture sim-time t0 (same stamp for all cams)."""
         return self.get_images(), self.last_capture_t0
-
-    @property
-    def weld_grasp(self) -> bool:
-        """True = legacy weld glue; False = real PhysX grasp."""
-        return self._weld
 
     def get_wrist_depth(self) -> np.ndarray | None:
         """Wrist depth (H, W) float32 metres, or None if the camera is off."""
@@ -2122,7 +2014,7 @@ class Phase0Scene:
             return
         pos = self.object.data.root_pos_w[0].detach().cpu().numpy().astype(np.float64)
         quat = self.object.data.root_quat_w[0].detach().cpu().numpy().astype(np.float64)
-        if not self._weld and self._coast_pos is not None:
+        if self._coast_pos is not None:
             if self._pin_quat() is not None:
                 quat = self._pin_quat()  # slide flat: no PhysX tipping (see __init__)
             # Dynamic body: advance OUR copy of the path, not the read-back pose.
@@ -2143,10 +2035,9 @@ class Phase0Scene:
             self._table_z + float(self._episode_object_half_height) - off_z
         )
         self._obj_velocity = new_vel
-        if not self._weld:
-            self._coast_pos = new_pos.copy()
+        self._coast_pos = new_pos.copy()
         # Dynamic body: PhysX velocity 0 so it does not add a second v·dt.
-        self._write_object_pose(new_pos, quat, new_vel if self._weld else np.zeros(3))
+        self._write_object_pose(new_pos, quat, np.zeros(3))
 
     def _ee_lin_vel_w(self) -> np.ndarray:
         """Hand linear velocity in world (m/s). Used to match the object on grasp free."""
@@ -2186,16 +2077,13 @@ class Phase0Scene:
         self._obj_kinematic = False
 
     def release_object(self) -> bool:
-        """Physics grasp only: hand the object to PhysX NOW (stop the scripted coast).
+        """Hand the object to PhysX NOW (stop the scripted coast).
 
         For a ``substep_cb`` that closes the gripper mid control step: without it the
         object keeps being teleported along its path until the next ``step`` call
         gets ``attach_object=True``. One-way, like the expert's close.
-        Weld mode: does nothing, returns False (weld needs ``attach_object``).
         Match hand speed so a mid-step reflex close does not free at coast speed.
         """
-        if self._weld:
-            return False
         if not self._phys_free:
             self._free_object(match_ee=True)
         return True
@@ -2263,7 +2151,7 @@ class Phase0Scene:
                 return self.abort_reason
 
         # Coasting object only: once PhysX owns it, collisions are real.
-        if attached or self._phys_free or self._attached:
+        if attached or self._phys_free:
             return None
 
         obj = self.object.data.root_pos_w[0].detach().cpu().numpy().astype(np.float64)
@@ -2287,43 +2175,6 @@ class Phase0Scene:
                     return self.abort_reason
         return None
 
-    def _write_attached_object(self) -> None:
-        """While held, glue the object to the hand at a fixed offset."""
-        ee_pos, ee_quat = self.get_ee_pose()
-        pos = ee_pos + self._attach_offset
-        self._obj_velocity = np.zeros(3, dtype=np.float64)
-        self._write_object_pose(pos, ee_quat, self._obj_velocity)
-
-    def set_attach(self, attach: bool) -> None:
-        """Grab (weld object to hand) or let go.
-
-        Grasp here is scripted, not a physics squeeze. Why: it is steady and
-        repeatable, so the expert's success does not depend on friction luck.
-        """
-        if attach and not self._attached:
-            ee_pos, _ = self.get_ee_pose()
-            obj = self.object.data.root_pos_w[0].detach().cpu().numpy().astype(np.float64)
-            # Keep the object where it was relative to the hand; cap how far below
-            # (``attach_z_offset_max``) so it cannot jump on grab.
-            z_off = float(
-                np.clip(float(obj[2] - ee_pos[2]), self._attach_z_offset_max, 0.0)
-            )
-            self._attach_offset = np.array([0.0, 0.0, z_off], dtype=np.float64)
-            self._attached = True
-            self._obj_kinematic = False
-            self._freeze_pose = None
-            self._was_frozen = False
-            # Held ⇒ fingers closed (command + measured), so eval latch/obs agree.
-            self._last_gripper_open = 0.0
-            self._snap_fingers(0.0)
-        elif not attach and self._attached:
-            # Snapshot weld pose before clearing — place freeze must pin this.
-            ee_pos, ee_quat = self.get_ee_pose()
-            pin = (ee_pos + self._attach_offset).astype(np.float64)
-            self._freeze_pose = (pin.copy(), np.asarray(ee_quat, dtype=np.float64).copy())
-            self._attached = False
-            self._attach_offset = np.zeros(3, dtype=np.float64)
-
     def set_ee_target(
         self,
         pos_w: np.ndarray,
@@ -2336,15 +2187,10 @@ class Phase0Scene:
         Runs IK (turns a hand target into joint angles). Sets targets only;
         the move happens on the next ``step``.
 
-        Optional ``vel_w`` (m/s, world): velocity feedforward when
-        ``robot.diffik_ff_gain`` K > 0. Plain form::
-
-            v_cmd = v_target + K · (p_target − p_hand)
-            p_ik  = p_hand + v_cmd / K   # = p_target + v_target / K
-
-        ``vel_w`` must be v̂_obj (forecast/coast object velocity), never FD of
-        consecutive aims. Zeros for a fixed pose. ``vel_w=None`` or K=0 →
-        absolute-pose DiffIK.
+        Optional ``vel_w`` (m/s, world): joint velocity feedforward
+        (``robot.joint_velocity_ff``). ``vel_w`` must be v̂_obj (forecast/coast
+        object velocity), never FD of consecutive aims. Zeros / None for a fixed
+        pose. ``joint_velocity_ff: false`` → absolute-pose DiffIK.
         """
         device = self.robot.device
         root_pos = self.robot.data.root_pos_w
@@ -2356,18 +2202,7 @@ class Phase0Scene:
             body_pos, body_quat, self._tcp_offset, self._tcp_offset_quat
         )
 
-        p_target = np.asarray(pos_w, dtype=np.float64).reshape(3)
-        p_ik = p_target
-        k_ff = float(self._diffik_ff_k)
-        if self._joint_vel_ff:
-            pass  # lead comes from q̇* + the substep ramp (below), not from v/K
-        elif k_ff > 0.0 and vel_w is not None:
-            # Full v̂_obj lead every tick: p_ik = p* + v̂_obj/K.
-            # A near-field blend that zeroed the lead when |aim−hand| was small
-            # made the hand trail and hunt on s1003 (aim stayed smooth).
-            v_hat = np.asarray(vel_w, dtype=np.float64).reshape(3)
-            tau = 1.0 / k_ff
-            p_ik = p_target + v_hat * tau
+        p_ik = np.asarray(pos_w, dtype=np.float64).reshape(3)
         des_pos_w = torch.tensor(p_ik, device=device, dtype=torch.float32).view(1, 3)
         des_quat_w = torch.tensor(quat_wxyz, device=device, dtype=torch.float32).view(1, 4)
         des_pos_b, des_quat_b = subtract_frame_transforms(
@@ -2399,9 +2234,6 @@ class Phase0Scene:
             self.robot.set_joint_velocity_target(vt)
             self._ramp_q0, self._ramp_qd, self._ramp_v = new_joint_pos.clone(), qd, v
         self._last_gripper_open = g
-        # Weld: teleport fingers. Physics grasp: PD target only, fingers stall on the object.
-        if self._weld:
-            self._snap_fingers(g)
 
     def _ride_j7_margin(self, root_pos: np.ndarray, lin_vel: np.ndarray, speed: float) -> float | None:
         """Smallest j7 distance (rad) to a limit over the planned chase + ride.
@@ -2414,7 +2246,7 @@ class Phase0Scene:
         from sim.ride_ik_check import ride_j7_margin
         from sim.state_machine import _yaw_about_z
 
-        sm = self.cfg.get("state_machine_params", {})
+        sm = _require(self.cfg, "state_machine_params")
         off = np.asarray(self._object_centre_offset, dtype=np.float64).reshape(3)
         centre = np.asarray(root_pos, dtype=np.float64) + off
         down = np.asarray(self.cfg["robot"]["init_pose"][3:], dtype=np.float64)
@@ -2429,9 +2261,9 @@ class Phase0Scene:
             tcp=float(self._tcp_offset[0, 2].item()),
             dt=float(self.dt),
             wait_s=0.0,  # chase starts on the first step; no home pause to replay
-            chase_speed=float(sm.get("robot_speed_max_m_s", 0.365)),
+            chase_speed=float(sm["robot_speed_max_m_s"]),
             ride_s=1.0,
-            keep_r_min=float(sm.get("robot_base_safe_zone_m", 0.1)),
+            keep_r_min=float(sm["robot_base_safe_zone_m"]),
         )
         m = r["margin"]
         return None if not np.isfinite(m) else float(m)
@@ -2456,46 +2288,6 @@ class Phase0Scene:
         x[:3] = torch.tensor(v_w, device=self.robot.device, dtype=torch.float32)
         A = J @ J.T + (0.01**2) * torch.eye(6, device=self.robot.device)
         return (J.T @ torch.linalg.solve(A, x)).view(1, -1)
-
-    def _step_weld_object(
-        self, kinematic_object: bool, attach_object: bool, freeze_object: bool
-    ) -> None:
-        """Legacy weld path: frozen (placed) > attached (welded) > sliding."""
-        # Releasing+freezing same frame: snapshot weld pose before clearing attach.
-        if (not attach_object) and self._attached and freeze_object:
-            ee_pos, ee_quat = self.get_ee_pose()
-            pin = (ee_pos + self._attach_offset).astype(np.float64)
-            self._freeze_pose = (pin.copy(), np.asarray(ee_quat, dtype=np.float64).copy())
-        self.set_attach(bool(attach_object))
-        if freeze_object:
-            self._obj_velocity[:] = 0.0
-            if self._freeze_pose is None:
-                pos = self.object.data.root_pos_w[0].detach().cpu().numpy().astype(np.float64)
-                quat = self.object.data.root_quat_w[0].detach().cpu().numpy().astype(np.float64)
-                self._freeze_pose = (pos.copy(), quat.copy())
-            pos, quat = self._freeze_pose
-            self._write_object_pose(pos, quat, self._obj_velocity)
-            self._obj_kinematic = True
-            self._was_frozen = True
-        elif self._attached:
-            # Picked up again: clear the old pin so it follows the hand.
-            self._freeze_pose = None
-            self._was_frozen = False
-            self._write_attached_object()
-        else:
-            # After place, keep pinning — never resume table-slide.
-            if self._was_frozen and self._freeze_pose is not None:
-                self._obj_velocity[:] = 0.0
-                pos, quat = self._freeze_pose
-                self._write_object_pose(pos, quat, self._obj_velocity)
-                self._obj_kinematic = True
-            else:
-                # Free on the table: restore the commanded speed (a grab zeroes it).
-                self._obj_velocity = self._obj_speed_cmd.copy()
-                self._obj_kinematic = bool(kinematic_object)
-                if self._obj_kinematic:
-                    self._write_kinematic_object()
-                    self._obj_speed_cmd = self._obj_velocity.copy()
 
     def _physics_substep(self, *, last: bool) -> None:
         """One PhysX step + refresh the asset buffers. Renders only on the ``last`` substep.
@@ -2532,9 +2324,8 @@ class Phase0Scene:
         Cameras render once, at the end. Logs, timestamps and images stay at
         the control rate.
 
-        Weld mode, object has three modes, checked in this order:
-        frozen (placed, pinned) > attached (held in hand) > sliding on the table.
-        Physics mode: scripted coast until the expert closes, then PhysX.
+        Object: scripted coast until the expert closes, then PhysX.
+        ``freeze_object`` is accepted for callers and ignored (physics grasp).
         Order per substep: [substep_cb] → write object / robot / container →
         PhysX step → refresh buffers → re-fix anything physics nudged.
         After the last substep: update cameras, measure object speed.
@@ -2581,11 +2372,8 @@ class Phase0Scene:
                 tgt = self.robot.data.joint_pos_target.clone()
                 tgt[:, self._arm_idx] = self._ramp_q0 + self._ramp_qd * (k + 1) * self.physics_dt
                 self.robot.set_joint_position_target(tgt)
-            if self._weld:
-                self._step_weld_object(kinematic_object, attach_object, freeze_object)
-            else:
-                # Physics grasp: no weld, no pin. Closing (attach / not-kinematic) frees the object.
-                self._step_physics_object(bool(attach_object) or not bool(kinematic_object))
+            # Closing (attach / not-kinematic) frees the object.
+            self._step_physics_object(bool(attach_object) or not bool(kinematic_object))
             self.robot.write_data_to_sim()
             self.object.write_data_to_sim()
             if self._mode == 2:
@@ -2604,24 +2392,11 @@ class Phase0Scene:
                 self.container.write_data_to_sim()
             # n > 1: render once below, AFTER the re-asserts, so frames show the true pose.
             self._physics_substep(last=False)
-            # Attach grasp: fingers are scripted. Re-snap after PhysX so object contact
-            # cannot leave them jammed ~0.03 m open (breaks eval closed threshold).
-            if self._weld:
-                if self._attached:
-                    self._last_gripper_open = 0.0
-                self._snap_fingers(self._last_gripper_open)
-            # Re-assert freeze after PhysX so contacts cannot kick the placed object.
-            if (freeze_object or self._was_frozen) and self._freeze_pose is not None and not self._attached:
-                pos, quat = self._freeze_pose
-                self._obj_velocity[:] = 0.0
-                self._write_object_pose(pos, quat, self._obj_velocity)
-                self.object.write_data_to_sim()
-                self.object.update(self.physics_dt)  # buffers must match pin (else 1-frame flicker)
             # Physics-grasp coast: PhysX table friction drags a teleported resting
             # body back a little every step (uneven read-back, e.g. 4 / 20 cm/s on
             # alternate frames at 25 Hz). Put it back on the scripted path so logs,
             # images and the next substep all see exactly speed * time.
-            if not self._weld and self._obj_kinematic and not self._phys_free and self._coast_pos is not None:
+            if self._obj_kinematic and not self._phys_free and self._coast_pos is not None:
                 q = self._pin_quat()
                 if q is None:
                     q = self.object.data.root_quat_w[0].detach().cpu().numpy().astype(np.float64)

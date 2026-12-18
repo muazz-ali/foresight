@@ -131,6 +131,7 @@ def classify_failure(
     schema: StageSchema | None = None,
     off_table: bool = False,
     abort_reason: str | None = None,
+    slipped: bool = False,
 ) -> str:
     """Give one reason an expert run failed (or "success").
 
@@ -140,6 +141,8 @@ def classify_failure(
     ended low) but never made it to the box; ``too-late`` = never got to lift.
     ``off_table`` = left the table footprint (even mid-chase).
     ``abort_reason`` (ee off table / object through box or base) → ``safety-abort``.
+    ``slipped`` (expert's slip check fired after close) → ``grasp-slip``; its
+    go-home jump makes max_stage 7 > placed, so stages alone said "timeout".
 
     Order: success → safety-abort → never-engaged → off-table →
     too-late → grasp-slip → early-close → timeout.
@@ -152,6 +155,8 @@ def classify_failure(
         return "success"
     if abort_reason:
         return "safety-abort"
+    if slipped:
+        return "grasp-slip"
 
     # Stuck at the first stage: the hand never got to the object.
     if max_stage <= sch.engaged:

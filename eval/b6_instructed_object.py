@@ -41,7 +41,7 @@ from interfaces.state import oracle_from_gt  # noqa: E402
 from policy.features import object_key  # noqa: E402
 from sim.state_machine import STAGE_APPROACH, STAGE_CLOSE, PickPlaceStateMachine  # noqa: E402
 
-DEFAULT_RADIUS_M = 0.06  # 6 cm — same spirit as eval/e3_report.py
+DEFAULT_RADIUS_M = 0.06  # 6 cm — same spirit as collection/oct_experiments/eval/e3_report.py
 _CARRY = np.array([0.50, 0.30, 0.12], dtype=np.float64)
 _DROP = np.array([0.50, 0.30, 0.06], dtype=np.float64)
 

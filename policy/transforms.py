@@ -3,7 +3,7 @@
 “Conditioning” = the 4 live future numbers (XY p̂, XY v̂):
   where the object will be (XY), and how fast it moves (XY).
 “Oracle state” = perfect sim pose saved each frame (14-D; Δ rebuild uses it).
-Δ defaults come from yaml (``policy_look_ahead_s`` / ``smolvla.yaml``).
+Δ default comes from the sim yaml (``policy_look_ahead_s``); noise from ``smolvla.yaml``.
 
 Why this file exists:
   * The saved data has clean, perfect numbers. A real camera + filter gives
@@ -36,22 +36,14 @@ class _SizedMapDataset(Protocol):
     def __getitem__(self, index: int) -> Any: ...
 
 
-# Default Δ and noise sizes come from policy/configs/smolvla.yaml.
-# If the yaml cannot be read, use the same numbers as the yaml has today.
-try:
-    _AUG_YAML = policy_aug_defaults()
-except OSError:
-    _AUG_YAML = {
-        "delta_min": 0.25,
-        "delta_max": 0.25,
-        "pos_noise_std": 0.015,
-        "vel_noise_std": 0.03,
-    }
+# Default Δ (sim yaml policy_look_ahead_s) and noise sizes (smolvla.yaml).
+# No fallback: a missing yaml must raise, not train on stale numbers.
+_AUG_YAML = policy_aug_defaults()
 
 
 @dataclass
 class AugConfig:
-    """Fixed Δ + sensor noise (values from ``smolvla.yaml``).
+    """Fixed Δ (sim yaml) + sensor noise (``smolvla.yaml``).
 
     Keep ``delta_min == delta_max`` while Δ is not packed — a spread only smears p̂.
     Widen / pack Δ as a 5th number when deploy latency varies.
@@ -72,7 +64,7 @@ class AugConfig:
     action_frame: str = "abs"
     # Noise (m) on the hand XYZ the model reads. Rel cond / delta action use the
     # clean hand, so this only stops "copy my hand + offset" shortcuts.
-    ee_noise_std: float = 0.0
+    ee_noise_std: float = _AUG_YAML["ee_noise_std"]
     # Claim labels (off = old behaviour). When on:
     #   * Δ is drawn ONCE per sample as a whole number of ticks (k_Δ·dt) and the
     #     SAME Δ builds the token and the labels;

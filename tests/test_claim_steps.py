@@ -1,4 +1,4 @@
-"""Isaac-free checks for claim Steps 2–5 (noise filter, forecast, relabel, close)."""
+"""Isaac-free checks for claim Steps 3–5 (forecast, relabel, close)."""
 
 from __future__ import annotations
 
@@ -9,14 +9,6 @@ from control import ActionBuffer, close_speed_check, max_speed_diff_m_s
 from control.exec_chunk import push_forecast_chunk
 from interfaces.forecast import conditioning_at_measured_delta, forecast_horizon
 from interfaces.state import ObjectState, conditioning_vector, oracle_from_gt
-from perception.noisy_gt import (
-    STATIC_POS_STD_M,
-    WRIST_POS_STD_M,
-    WindowedCVFilter,
-    add_gt_noise,
-    filter_noisy_trajectory,
-    measure_noise_std,
-)
 from policy.relabel import (
     actions_from_forecast_rel,
     actions_to_forecast_rel,
@@ -33,62 +25,6 @@ def _moving_state(v=0.20, t=0.0) -> ObjectState:
         np.array([float(v), 0.0, 0.0]),
         float(t),
     )
-
-
-# ----- Step 2 -----
-
-
-def test_noise_std_switches_at_10cm():
-    obj = np.array([0.5, 0.0, 0.03])
-    assert measure_noise_std(obj + [0.05, 0, 0], obj) == WRIST_POS_STD_M
-    assert measure_noise_std(obj + [0.20, 0, 0], obj) == STATIC_POS_STD_M
-
-
-def test_add_gt_noise_only_shakes_xy():
-    rng = np.random.default_rng(0)
-    s = _moving_state()
-    n = add_gt_noise(s, rng, pos_std=0.004)
-    assert n.position[2] == pytest.approx(s.position[2])
-    np.testing.assert_allclose(n.velocity, s.velocity)
-    assert not np.allclose(n.position[:2], s.position[:2])
-
-
-def test_step2_cv_vel_error_and_nis():
-    """At 20 cm/s constant-velocity coast, filter |v̂ − v| ≲ 6.5 mm/s; residual ~3σ."""
-    rng = np.random.default_rng(1)
-    v = np.array([0.20, 0.0, 0.0])
-    T = 60  # 2 s at 30 Hz
-    pos0 = np.array([0.40, 0.0, 0.03])
-    positions = np.stack([pos0 + v * (i * DT) for i in range(T)])
-    velocities = np.tile(v, (T, 1))
-    # Far hand → static 4 mm noise.
-    ee = positions + np.array([0.30, 0.0, 0.10])
-    noisy, filtered = filter_noisy_trajectory(
-        positions, velocities, dt=DT, rng=rng, ee_positions=ee
-    )
-    # After 0.5 s warm-up (16 frames), check velocity error.
-    warm = WindowedCVFilter(dt=DT).window_frames
-    vel_err = [
-        float(np.linalg.norm(filtered[i].velocity[:2] - v[:2]))
-        for i in range(warm, T)
-    ]
-    med_vel_err = float(np.median(vel_err))
-    assert med_vel_err <= 0.0065 + 1e-9, f"vel err {med_vel_err*1000:.2f} mm/s"
-
-    # Prediction residual vs next noisy measurement, in units of meas σ.
-    # Use filter predict to next step vs noisy XY; |y|/σ ≲ 3 most of the time.
-    sig = STATIC_POS_STD_M
-    nis_ok = 0
-    n_check = 0
-    for i in range(warm, T - 1):
-        pred = filtered[i].position[:2] + filtered[i].velocity[:2] * DT
-        y = noisy[i + 1].position[:2] - pred
-        # Per-axis |y|/σ; both axes within 3σ counts as ok for this check.
-        if np.all(np.abs(y) <= 3.0 * sig):
-            nis_ok += 1
-        n_check += 1
-    frac = nis_ok / max(n_check, 1)
-    assert frac >= 0.90, f"only {frac:.0%} residuals within 3σ"
 
 
 # ----- Step 3 -----

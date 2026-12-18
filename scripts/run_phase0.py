@@ -88,7 +88,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "conditioning look-ahead (s) for the future-XY pack; "
-            "default is sm.policy_look_ahead_s (else lookahead_s)"
+            "default is sm.policy_look_ahead_s"
         ),
     )
     return parser
@@ -197,7 +197,7 @@ def run_speed_bin(args, scene, sm, speed: float, n_trials: int, metrics_path: Pa
                     float(args.delta)
                     if args.delta is not None
                     else float(
-                        getattr(sm, "policy_look_ahead_s", sm.max_aim_ahead_s)
+                        sm.policy_look_ahead_s
                     )
                 ),
             )
@@ -237,6 +237,7 @@ def run_speed_bin(args, scene, sm, speed: float, n_trials: int, metrics_path: Pa
             schema=sm.stage_schema,
             off_table=bool(meta.get("off_table", False)),
             abort_reason=meta.get("abort_reason"),
+            slipped=bool(meta.get("slipped", False)),
         )
         # A crash overrides any other label: we have no trustworthy data to classify.
         if err:
@@ -291,11 +292,7 @@ def run_speed_bin(args, scene, sm, speed: float, n_trials: int, metrics_path: Pa
                             float(
                                 meta.get(
                                     "delta",
-                                    getattr(
-                                        sm,
-                                        "policy_look_ahead_s",
-                                        sm.max_aim_ahead_s,
-                                    ),
+                                    sm.policy_look_ahead_s,
                                 )
                             )
                         ],
@@ -509,11 +506,7 @@ def main() -> None:
         )
         sm = StateMachineClass(cfg, dt=scene.dt)
         log_event(log, f"Expert intercept-servo. Step time {sm.dt:.3f} s. Look-ahead {sm.max_aim_ahead_s:.2f} s.")
-        log_event(
-            log,
-            f"Robot approach pad {sm.robot_approach_pad_s:.3f} s, "
-            f"hand speed cap {sm.robot_speed_max_m_s:.2f} m/s.",
-        )
+        log_event(log, f"Hand speed cap {sm.robot_speed_max_m_s:.2f} m/s.")
         log_how_to_read(
             log,
             max_aim_ahead_s=float(sm.max_aim_ahead_s),

@@ -66,7 +66,7 @@ def _init():
         ch.get("stop_trusting_depth_below_m", ch.get("latch_lo_m", 0.07))
     )
     _Z_BIAS_M = float(ch.get("depth_z_bias_m", 0.0))
-    _TCP = np.asarray(robot.get("tcp_offset", [0.0, 0.0, 0.107]), dtype=np.float64).reshape(3)
+    _TCP = np.asarray(robot["tcp_offset"], dtype=np.float64).reshape(3)
     _WRIST_POS = np.asarray(wrist.get("pos", [0.065, 0.0, 0.0]), dtype=np.float64).reshape(3)
     _WRIST_QUAT = np.asarray(
         wrist.get("quat_wxyz", [0.0, 0.7071068, 0.7071068, 0.0]), dtype=np.float64

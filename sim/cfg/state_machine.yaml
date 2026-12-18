@@ -10,6 +10,8 @@ state_machine_params:
 
   # --- stage 1: intercept → close ---
   max_aim_ahead_s: 0.4
+  # Policy look-ahead Δ (collect/train/eval); was policy_look_ahead_ms: 250 before 9468ab8.
+  policy_look_ahead_s: 0.25
   robot_speed_max_m_s: 2.5
   aim_refine_iters: 3
   # Chase near-box: |dx|,|dy|,|dz| (m). Inside → settle aim (object + 1 tick).
@@ -17,6 +19,9 @@ state_machine_params:
   # Inside the 0.01 m box the robot rides with the object.
   # Inside this 0.002 m box the gripper closes.
   close_xy_ok_m: 0.002
+  # Close only when speeds match: |Δv|·gripper_close_time_s ≤ slack (lock-v1 rule).
+  close_speed_guard: true
+  close_speed_slack_m: 0.0025
   ride_correction_gain: 0.55
   grasp_yaw_mode: along
   # Object inside this circle around the base: stop and go home.
@@ -56,6 +61,5 @@ claim_height:
   z_slack_m: 0.005                  # height close-band; gate uses half
   stop_trusting_depth_below_m: 0.07
   use_depth_below_m: 0.20
-  depth_percentile: 90.0
   depth_z_bias_m: 0.0
   depth_rmse_max_m: 0.01

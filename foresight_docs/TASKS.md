@@ -13,7 +13,7 @@ Start with items 1–3 as one code change; item 4 in parallel.
   actually sent.
 - [x] 3. Motion model: constant velocity, ≥ 10-frame history, no acceleration from frames
   (`perception/cv_window.py`, `tests/test_cv_window.py`).
-- [ ] 4. Mode 2 scene: one moving target (0–30 cm/s), still look-alike distractors, cubes +
+- [ ] 4. Mode 2 scene: one moving target (0–20 cm/s; 30 cm/s dropped 2026-12-15, no table fits the path), still look-alike distractors, cubes +
   5 low fruit; drop beer and bottle. **Code done** (`sim/mode2_layout.py`, `sim/scene.py`,
   `sim/mode2_cfg.yaml`, `scripts/run_mode2.py --speeds`); **needs the Isaac smoke** in GATES §1.
 - [ ] 5. VLA pointing output. **Label done:** `point_box` logged in collect →

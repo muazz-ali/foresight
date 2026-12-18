@@ -34,8 +34,9 @@ The flag waives only `dv_close_median_le_0p7`; it is stored as `waived` +
 `waiver_reason` in `c30_prechek.json`. Copy the same line into `LOCK.txt`, then tag
 `expert-lock-v2`.
 
-**Mode 2 expert smoke** (TASKS 4), before the lock: `scripts/run_mode2.py --speeds 0 0.1 0.2 0.3`,
-n = 20 per object. **PROPOSED** bar: ≥ 18/20 per object at each speed; every failure has
+**Mode 2 expert smoke** (TASKS 4), before the lock: `scripts/run_mode2.py --speeds 0 0.1 0.2`,
+n = 20 per object. Mode 2 is 0–20 cm/s (decided 2026-12-15): at 30 cm/s no table in the
+pool fits a clear 1.5 s path inside reach (needs a band ≥ ~0.91 m), so every 0.3 seed skipped. **PROPOSED** bar: ≥ 18/20 per object at each speed; every failure has
 a label; no "never reached the object".
 
 ## 2. M1 — learned fast tracker (TASKS 8–12)

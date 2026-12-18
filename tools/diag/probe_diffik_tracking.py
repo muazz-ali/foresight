@@ -281,16 +281,12 @@ def main() -> None:
             "residual_tip_lag_ms": tau_ms,
         }
 
-    ff_k = float(cfg.get("robot", {}).get("diffik_ff_gain", 0.0) or 0.0)
-    tip_pad_ms = float(cfg.get("state_machine_params", {}).get("robot_approach_pad_s", 0.0) or 0.0) * 1000.0
     payload = {
         "metric": (
             "e = pinch_actual − pinch_cmd; along = e·û; cross = e·n̂. "
             "+along = hand ahead of the moving command (lag → negative). "
             "Steady window after {:.2f} s for {:.2f} s."
         ).format(STEADY_SKIP_S, STEADY_HOLD_S),
-        "diffik_ff_gain": ff_k,
-        "tip_lag_pad_ms": tip_pad_ms,
         "z_grasp_m": z_grasp,
         "table_z_m": float(scene._table_z),
         "tcp_offset_m": list(cfg.get("robot", {}).get("tcp_offset", [])),
@@ -311,7 +307,6 @@ def main() -> None:
         "",
         payload["metric"],
         "",
-        f"DiffIK FF gain K = **{ff_k:.2f}** (1/s); tip_lag_pad = **{tip_pad_ms:.0f}** ms.",
         f"Grasp Z = table + {args.grasp_z_above_table_m:.3f} m = **{z_grasp:.4f} m**. "
         f"Palm down. Pinch = ``get_pinch_point``.",
         "",
@@ -357,7 +352,7 @@ def main() -> None:
         "",
         "- **along < 0**: pinch trails the moving command (classic DiffIK lag).",
         "- **cross ≠ 0**: sideways miss — cannot be a pure time lag.",
-        "- Gate target: |along mean| ≤ 1 mm, cross wobble ≤ 1 mm → tip_lag_pad ≈ 0.",
+        "- Gate target: |along mean| ≤ 1 mm, cross wobble ≤ 1 mm → no aim pad needed.",
         "",
         f"JSON: `{out / 'diffik_tracking.json'}`",
         "",

@@ -242,7 +242,7 @@ if __name__ == "__main__":
     cfg = load_yaml(root / "sim" / "phase0_cfg.yaml")
     est = StaticCamEstimator.from_cfg(cfg)
     start_ok = est.start(rgb[0], oracle[0, :3])
-    fps = int(cfg.get("static_camera", {}).get("fps", 25))
+    fps = int(cfg["static_camera"]["fps"])
 
     hits, rows, frames = 0, [], []
     for t in range(len(rgb)):

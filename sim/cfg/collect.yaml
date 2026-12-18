@@ -64,18 +64,16 @@ robot:
   arm_joint_stiffness: 400.0
   arm_joint_damping: 80.0
 
-  # Physical close model (B1). When enabled, fingers rate-limit instead of snap.
+  # Finger timing for the expert's pad-contact time (sim/gripper_actuator.py).
   gripper_actuator:
-    enabled: true
     v_finger_m_s: 0.05
     t_cmd_s: 0.030
-    t_force_s: 0.050
 
 # =============================================================================
 # SCENE — house USD + throw + meshes (phase0 defaults; mode2 overrides)
 # =============================================================================
 scene:
-  # Physics fingers (no weld). Catchable throws + chase guards handle speed.
+  # Physics fingers. Catchable throws + chase guards handle speed.
   object_mass: 0.05
   object_friction: 2.0
   use_primitive: false              # true = debug sphere
@@ -106,7 +104,6 @@ scene:
   long_object_container_min_xy_m: [0.24, 0.12]
   # Bowl seed (m). Layout: X −0.03 m from seed, Y = real +Y table rim.
   container_xy_clip: [[0.3, 0.4], [0.41, 0.45]]  # seed; layout overwrites
-  attach_z_offset_max: -0.005       # weld only: object at most this far below EE
   object_xy_bounds: [[0.48, 0.72], [-0.2, 0.1]]  # seed; layout overwrites
   container_xy: [0.35, 0.42]        # X seed (layout does −0.03 m); Y → +Y rim
 
@@ -153,8 +150,12 @@ scene:
 # LIGHTING — behind / above static_camera
 # =============================================================================
 lighting:
+  # Fixed fill (a random draw here would shift every seed's layout via asset_rng).
+  # 350 + sun 150–750 left dark-top tables at mean px 42–54; 2000 + 600–1600 → 86,
+  # brightest house 167 with 0 clipped px (light probe 2026-12-15).
+  dome_intensity: 2000.0
   temperature: [4000, 8000]
-  intensity: [150, 750]
+  intensity: [600, 1600]
   behind_m: [3.0, 12.0]
   above_m: [2.0, 15.0]
   side_m: [-2.0, 2.0]

@@ -61,7 +61,6 @@ def gates_from_state_machine(sm: Any) -> dict[str, float]:
         "grasp_dy": float(ok[1]),
         "grasp_dz": float(ok[2]),
         "close_gripper_s": float(sm.close_gripper_s),
-        "close_depth_m": float(sm.close_depth_m),
         "dt": float(sm.dt),
     }
 
@@ -72,20 +71,13 @@ def _gates_from_cfg() -> dict[str, float]:
 
     cfg = load_yaml(_CFG_PATH)
     sm = cfg["state_machine_params"]
-    scene = cfg.get("scene", {})
-    physics = not bool(scene.get("use_weld_grasp", False))
-    close_s = float(
-        sm["SM_hold_to_close_fingers_s"]
-        if physics
-        else sm.get("hold_closed_weld_s", sm["SM_hold_to_close_fingers_s"])
-    )
+    close_s = float(sm["SM_hold_to_close_fingers_s"])
     ok = sm["grasp_xyz_ok_m"]
     return {
         "grasp_dx": float(ok[0]),
         "grasp_dy": float(ok[1]),
         "grasp_dz": float(ok[2]),
         "close_gripper_s": close_s,
-        "close_depth_m": float(sm.get("close_depth_m", 0.0)),
         "dt": float(cfg["sim"]["dt"]),
     }
 

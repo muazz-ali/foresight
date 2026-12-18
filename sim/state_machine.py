@@ -128,8 +128,8 @@ def episode_max_steps(cfg: dict, dt: float | None = None) -> int:
 class StateMachineCommand:
     """One tick of orders: where the hand goes, open or closed, and how the sim moves the object.
 
-    The three object flags tell the scene who moves the object this step:
-    the table slide (kinematic), the hand (attach), or nobody (freeze).
+    The object flags tell the scene who moves the object this step:
+    the table slide (kinematic) or PhysX (attach = grasp; freeze is ignored).
 
     ``velocity`` is v̂_obj for DiffIK feedforward: the same object coast
     velocity ``_forecast`` uses (not FD of consecutive aims). Zeros when the
@@ -141,8 +141,8 @@ class StateMachineCommand:
     gripper_open: float  # 1=open, 0=closed
     stage: int
     kinematic_object: bool  # True while we slide the object on the table
-    attach_object: bool  # True while the object is held (snapped to the hand)
-    freeze_object: bool = False  # pause object pose (open / home / done)
+    attach_object: bool  # True = grasp: scene frees the object to PhysX
+    freeze_object: bool = False  # open / home / done; the scene ignores it
     velocity: np.ndarray | None = None  # (3,) m/s = v̂_obj; None → zeros at scene
 
 class PickPlaceStateMachine:
@@ -162,35 +162,31 @@ class PickPlaceStateMachine:
         """
         self._p = dict(_require(cfg, "state_machine_params"))
         robot = _require(cfg, "robot")
-        scene = cfg.get("scene") or {}
+        scene = _require(cfg, "scene")
 
         self.dt = float(dt if dt is not None else sim_dt(cfg))
-        # E6 option (default off = old behaviour): "along" turns the hand about world Z
+        # E6 option ("fixed" = old behaviour): "along" turns the hand about world Z
         # so the finger pads line up with the object's motion during approach/close/lift.
-        self.grasp_yaw_mode = str(self._p.get("grasp_yaw_mode", "fixed"))
+        self.grasp_yaw_mode = str(_require(cfg, "state_machine_params", "grasp_yaw_mode"))
         self._grasp_quat: np.ndarray | None = None
         # Yaml robot_base_safe_zone (mm), stored here in metres. 0 = off.
-        self.robot_base_safe_zone_m = float(self._p.get("robot_base_safe_zone_m", 0.0))
+        self.robot_base_safe_zone_m = self._f("robot_base_safe_zone_m")
         # Diag only (smoke_physics_grasp.py --miss): stay at stage 0, never chase.
         self.hold_home = False
 
         # --- timings -----------------------------------------------------
-        # Weld-only dwell. Physics grasp replaces this with SM_hold_to_close_fingers_s.
-        self.close_gripper_s = self._f("hold_closed_weld_s", 0.1)
         # Only clock. The episode loop stops after this many seconds.
         self.episode_max_s = self._f("episode_max_s")
         # --- interception ------------------------------------------------
         self.max_aim_ahead_s = self._f("max_aim_ahead_s")  # (plan: 0.25 s)
         # The look-ahead we write into the policy's 4 numbers. Kept separate from
-        # the aim look-ahead above; falls back to it if the yaml has no value.
-        self.policy_look_ahead_s = self._f("policy_look_ahead_s", self.max_aim_ahead_s)
-        # Extra aim time. 0: joint speed feed already covers fingertip lag.
-        self.robot_approach_pad_s = self._f("robot_approach_pad_s", 0.0)
+        # the aim look-ahead above; required (no fallback).
+        self.policy_look_ahead_s = self._f("policy_look_ahead_s")
         self.robot_speed_max_m_s = self._f("robot_speed_max_m_s")
         # Carry / lower / home / done: commanded point moves at most this fast.
         self.transport_speed_max_m_s = self._f("transport_speed_max_m_s")
-        # Passes of "guess travel time -> re-aim -> guess again" (default 3).
-        self.aim_refine_iters = int(self._p.get("aim_refine_iters", 3))
+        # Passes of "guess travel time -> re-aim -> guess again".
+        self.aim_refine_iters = int(self._f("aim_refine_iters"))
 
         # --- tolerances ---------------------------------------------------
         # One chase→close gate: |dx|, |dy|, |dz| (metres).
@@ -201,33 +197,36 @@ class PickPlaceStateMachine:
         self.grasp_xyz_ok_m = np.asarray(ok, dtype=np.float64).reshape(3)
         self.grasp_xy_tol = float(max(self.grasp_xyz_ok_m[0], self.grasp_xyz_ok_m[1]))
         self.grasp_z_tol = float(self.grasp_xyz_ok_m[2])
-        # B5: CLOSE only when |dx|,|dy| ≤ this (default 2 mm). Chase uses grasp_xyz_ok.
-        self.close_xy_ok_m = float(self._p.get("close_xy_ok_m", 0.002))
+        # B5: CLOSE only when |dx|,|dy| ≤ this (2 mm). Chase uses grasp_xyz_ok.
+        self.close_xy_ok_m = self._f("close_xy_ok_m")
         # Ride correction gain: inside the chase box aim += k·(object_now − hand).
         # The fixed tip-lag lead leaves a speed/heading-dependent residual (2–4 mm
         # at 30 cm/s on diagonal throws) that sat just outside close_xy_ok, so the
         # hand never closed (B1 smoke). 0 = off (old behaviour).
-        self.ride_k = float(self._p.get("ride_correction_gain", 0.0))
+        self.ride_k = self._f("ride_correction_gain")
         # CLOSE also needs |dz| ≤ close_z_ok (default = the 12 mm chase-box z).
-        # The 2 mm XY check closes on the same step it passes. Riding inside the
-        # 10 mm box is what matches speed, so there is no second drift check.
         self.close_z_ok_m = float(self._p.get("close_z_ok_m", self.grasp_z_tol))
+        # Speed-matched close (expert-lock-v1 behaviour): the 2 mm box must hold now
+        # and at finger contact, and |Δv|·t_close ≤ slack (2.5 mm / 0.18 s = 1.39 cm/s).
+        # Dropping it in 9468ab8 doubled C30 |Δv| at close (0.99 → 1.76 cm/s).
+        self.close_speed_gate = bool(_require(cfg, "state_machine_params", "close_speed_guard"))
+        self.close_speed_slack_m = self._f("close_speed_slack_m")
         # One arrival box for lift / carry / lower / home XY: |dx|, |dy|, |dz|.
         # Held hands settle ~12–15 mm above a drop command; 15 mm made lowers stall.
-        self.arrived_m = self._f("arrived_xyz_m", 0.03)
+        self.arrived_m = self._f("arrived_xyz_m")
         self.place_z_tol = self.arrived_m
         # "In the bowl" is the same box around the bowl center. Release Z is separate.
         self.place_xy_tol = self.arrived_m
         self._box_inner_half_xy: np.ndarray | None = None  # set_box_poses(box_half_xy=...)
         # Ball around the start pose. Inside it, go-home can finish.
-        self.home_radius_m = self._f("home_radius_m", 0.10)
+        self.home_radius_m = self._f("home_radius_m")
 
         # --- heights ------------------------------------------------------
         self.lift_height_m = self._f("lift_height_m")
         # Open pose: bowl center, this far under the rim. Scene builds the point.
-        self.release_below_rim_m = self._f("release_below_rim_m", 0.01)
+        self.release_below_rim_m = self._f("release_below_rim_m")
         # Floor for chase/close aim Z (ride-contact: avocado/peach tip through table).
-        self.min_aim_z_above_table = float(scene.get("min_aim_z_above_table_m", 0.015))
+        self.min_aim_z_above_table = float(scene["min_aim_z_above_table_m"])
         # Claim p̂z / z_grasp (collect ≥20 cm, lock median <10 cm). See grasp_height.
         from interfaces.grasp_height import ZLatch
 
@@ -235,52 +234,44 @@ class PickPlaceStateMachine:
         self.z_grasp: float | None = None
         # Approx half-height for GT top when wrist depth is missing (sphere on table).
         # Overwritten each episode via set_object_half_height(scene mesh size).
-        self._obj_half_h = float((scene.get("object_radius") or 0.03))
+        self._obj_half_h = float(scene["object_radius"])
         # Expert aim Z = object centre (reliable demos). Pack p̂z can come from
         # wrist depth latch so the policy trains on estimated height, not GT.
-        ch = cfg.get("claim_height") if isinstance(cfg.get("claim_height"), dict) else {}
+        ch = _require(cfg, "claim_height")
         # Aim Z = object centre by default (reliable demos).
         self.close_at_object_center = bool(ch.get("close_at_object_center", True))
         # Pack p̂z from wrist depth latch when true (not GT centre).
-        self.use_object_height_from_depth = bool(
-            ch.get("use_object_height_from_depth", True)
-        )
-        self.depth_rmse_max_m = float(ch.get("depth_rmse_max_m", 0.01))
+        self.use_object_height_from_depth = bool(ch["use_object_height_from_depth"])
+        self.depth_rmse_max_m = float(ch["depth_rmse_max_m"])
         # A4: add onto wrist z_top (yaml depth_z_bias_m).
-        self.depth_z_bias_m = float(ch.get("depth_z_bias_m", 0.0))
+        self.depth_z_bias_m = float(ch["depth_z_bias_m"])
         # Depth top → grasp Z uses half-height (object centre), not a yaml insert.
         self._z_latch.insert_m = float(self._obj_half_h)
         # Fallback if live cam pose is missing (hand cam above TCP).
-        tcp = robot.get("tcp_offset") or [0.0, 0.0, 0.1034]
-        self._wrist_cam_above_tcp_m = float(tcp[2]) if len(tcp) >= 3 else 0.1034
+        tcp = robot["tcp_offset"]
+        self._wrist_cam_above_tcp_m = float(tcp[2])
         # Wrist point cloud (A4): intrinsics + mount + TCP from the yaml.
         from interfaces.grasp_height import wrist_intrinsics
 
-        wc = cfg.get("wrist_camera") or {}
+        wc = _require(cfg, "wrist_camera")
         self._wrist_K = wrist_intrinsics(cfg)
         self._tcp_offset_m = np.asarray(tcp, dtype=np.float64).reshape(3)
-        self._wrist_pos_m = np.asarray(wc.get("pos", [0.065, 0.0, 0.0]), dtype=np.float64)
-        self._wrist_quat = np.asarray(
-            wc.get("quat_wxyz", [0.0, 0.7071068, 0.7071068, 0.0]), dtype=np.float64
-        )
+        self._wrist_pos_m = np.asarray(wc["pos"], dtype=np.float64)
+        self._wrist_quat = np.asarray(wc["quat_wxyz"], dtype=np.float64)
         self.p_hat_z: float | None = None  # pack height (depth or centre)
-        # Wrist depth close gate (m). 0 = off (use GT / latched z_grasp). Needs a depth reading.
-        self.close_depth_m = self._f("close_depth_m", 0.0)
         # Held object farther than this from the hand = it slipped out (physics grasp).
-        self.robot_distance_to_object_m = self._f("robot_distance_to_object_m", 0.10)
+        self.robot_distance_to_object_m = self._f("robot_distance_to_object_m")
         # After the drop: rise this far above the bowl rim (XY held) before going home.
-        self.move_up_m = self._f("move_up_above_container_m", 0.05)
+        self.move_up_m = self._f("move_up_above_container_m")
 
         # init_pose = (x, y, z, quat wxyz): the home spot. Its quat is "gripper
         # pointing down", which we reuse for every stage that does not turn the hand.
         self.init_pose = np.asarray(robot["init_pose"], dtype=np.float64)
         self._down_quat = self.init_pose[3:].copy()
 
-        # Real PhysX grasp (no weld) — same default as sim/scene.py.
-        self.physics_grasp = not bool(scene.get("use_weld_grasp", False))
         # Finger travel time (robot). Physics close waits this long before freeing
         # the object to PhysX so the pads are already shut (else ≥50 cm/s slips).
-        self.finger_close_s = float(robot.get("gripper_close_time_s", 0.180))
+        self.finger_close_s = float(robot["gripper_close_time_s"])
         # Pad-contact time for the predictive close gate (cmd + travel, no force).
         from sim.gripper_actuator import nominal_t_contact_s
 
@@ -295,15 +286,12 @@ class PickPlaceStateMachine:
             if "t_cmd_s" in ga:
                 kwargs["t_cmd_s"] = float(ga["t_cmd_s"])
             self.t_contact_s = float(nominal_t_contact_s(**kwargs))
-        if self.physics_grasp:
-            # Same yaml wait: release holds this long; close may be extended below.
-            self.release_hold_s = self._f("SM_hold_to_close_fingers_s")
-            self.close_gripper_s = self.release_hold_s
-            # Dwell must cover finger travel + a squeeze beat before the lift.
-            if self.close_gripper_s < self.finger_close_s + 0.15:
-                self.close_gripper_s = self.finger_close_s + 0.15
-        else:
-            self.release_hold_s = self.close_gripper_s
+        # Same yaml wait: release holds this long; close may be extended below.
+        self.release_hold_s = self._f("SM_hold_to_close_fingers_s")
+        self.close_gripper_s = self.release_hold_s
+        # Dwell must cover finger travel + a squeeze beat before the lift.
+        if self.close_gripper_s < self.finger_close_s + 0.15:
+            self.close_gripper_s = self.finger_close_s + 0.15
 
         # B1: count every GT fallback (z_top / XY / vel / Δ). Must stay 0 for a valid run.
         self.gt_fallback = {"z_top": 0, "object_xy": 0, "velocity": 0, "delta": 0}
@@ -504,6 +492,7 @@ class PickPlaceStateMachine:
         self.t_lag_meas_s: float | None = None
         # Chase stopped by the reach rule → B1 judge labels it F1 "unreachable".
         self.reach_stopped = False
+        self.slipped = False  # slip check fired in lift/carry/lower → label grasp-slip
         self.aim_branch = "none"  # last tick's chase-aim branch (AIM_BRANCHES)
         self.p_now = np.full(3, np.nan)  # last chase tick's object-now (F2)
 
@@ -536,6 +525,7 @@ class PickPlaceStateMachine:
             "dv_at_close_m_s": self.dv_at_close_m_s,
             "t_lag_meas_s": self.t_lag_meas_s,
             "unreachable": bool(self.reach_stopped),
+            "slipped": bool(self.slipped),
         }
 
     # -------------------------------------------------------------- helpers
@@ -579,16 +569,14 @@ class PickPlaceStateMachine:
         vel: np.ndarray,
         goal_z: float | None = None,
     ) -> float:
-        """Far-chase lead from *now*: travel time + ``robot_approach_pad_s``.
+        """Far-chase lead from *now*: travel time (joint speed feed covers tip lag).
 
         Same for every Δ (pass ``obj`` = object-now). No extra ``dt``: the old
         Δ=0-only ``+dt`` aimed one tick further ahead than the delayed path.
-        Far → look-ahead cap + pad. On top of the object → collapses to the pad
-        so the hand rides instead of running a fixed 0.25 s ahead.
+        Far → look-ahead cap. On top of the object → collapses to 0 so the hand
+        rides instead of running a fixed 0.25 s ahead.
         """
-        return self._intercept_travel_s(ee, obj, vel, goal_z=goal_z) + float(
-            self.robot_approach_pad_s
-        )
+        return self._intercept_travel_s(ee, obj, vel, goal_z=goal_z)
 
     def _grasp_gate_ok(
         self,
@@ -975,7 +963,7 @@ class PickPlaceStateMachine:
                 # the hand v·dt/(1+ride_k) ahead — outside the 2 mm close box
                 # (C30 +3.5 mm ride lead). An older bare-p_now run trailed
                 # −5 mm (before FF); if it trails again, tune the FF τ, not a
-                # tick here. Far chase: p_now + v·(travel + pad). Do NOT add Δ
+                # tick here. Far chase: p_now + v·travel. Do NOT add Δ
                 # again. forecast_off → delayed p.
                 # ``aim_branch`` is logged per tick (code-path flag, not a
                 # post-hoc label).
@@ -1026,14 +1014,30 @@ class PickPlaceStateMachine:
                     self.ride_dv_cms.append(
                         100.0 * float(np.linalg.norm(v_hand[:2] - vel[:2]))
                     )
-                # Close when the hand is inside the 2 mm box. The 10 mm box already
-                # put the hand on the object's speed, so this is the only close line.
+                # Close in the 2 mm box; with the speed gate, also at contact and
+                # only once |Δv| fits the slack (the hand keeps riding until then).
                 settled = (
                     near_ok
                     and err_dx <= float(self.close_xy_ok_m)
                     and err_dy <= float(self.close_xy_ok_m)
                     and err_z <= float(self.close_z_ok_m)
                 )
+                if settled and self.close_speed_gate:
+                    if v_hand is None:
+                        settled = False  # no hand-speed sample yet (first tick)
+                    else:
+                        from control.close_guard import predictive_close_check
+
+                        settled = predictive_close_check(
+                            ee[:2],
+                            obj_now[:2],
+                            v_hand[:2],
+                            vel[:2],
+                            t_contact_s=float(self.t_contact_s),
+                            xy_ok_m=float(self.close_xy_ok_m),
+                            close_time_s=float(self.finger_close_s),
+                            slack_m=float(self.close_speed_slack_m),
+                        ).ok
                 if settled:
                     logger.info(
                         "    grasp gate: XY %.1f cm, Z %.1f cm, speed %.0f cm/s, "
@@ -1067,21 +1071,17 @@ class PickPlaceStateMachine:
                     # snap here shoved s1003 ~2 mm off and the egg slipped.
                     z_close = float(self.z_grasp) if self.z_grasp is not None else float(obj[2])
                     target = np.array([ee[0], ee[1], z_close], dtype=np.float64)
-                    if self.physics_grasp:
-                        attach, kin = False, True
-                    else:
-                        attach, kin = True, False
+                    attach, kin = False, True
 
         # Stage 3 — CLOSE FINGERS: shut the gripper. ``attach`` means "grasp now":
-        # weld mode glues the object to the hand; physics mode frees it to PhysX
-        # and the fingers squeeze it. Same flag, the scene decides (sim/scene.py).
+        # the scene frees the object to PhysX and the fingers squeeze it.
         elif self.stage == STAGE_CLOSE:
             # Hold hand XY; DiffIK FF keeps ~v_obj while the fingers shut.
             # Do not snap to forecast(base_tau) — that jerked s1003 off-center.
             grip = 0.0
             z_close = float(self.z_grasp) if self.z_grasp is not None else float(obj[2])
             target = np.array([ee[0], ee[1], z_close], dtype=np.float64)
-            if self.physics_grasp and self.timer_s < self.finger_close_s:
+            if self.timer_s < self.finger_close_s:
                 # Keep the scripted coast until pads are closed. Freeing on tick 0
                 # left a 50 cm/s shear and every close slipped at ~10 cm.
                 attach, kin = False, True
@@ -1100,6 +1100,7 @@ class PickPlaceStateMachine:
         ):
             gap_cm = 100.0 * float(np.linalg.norm(obj - ee_obs))
             logger.info("    object slipped (%.0f cm from hand); going home", gap_cm)
+            self.slipped = True
             self.stage = STAGE_HOME
             self.timer_s = 0.0
             target = self._home_target(ee)
@@ -1120,7 +1121,10 @@ class PickPlaceStateMachine:
                 self._lift_anchor = ee.copy()
             target = self._lift_anchor.copy()
             target[2] = self.lift_z
-            if self._xyz_close(ee, target):
+            # Up at lift height also counts: near the base the elbow (j4) is at its
+            # limit and the hand settles 3 cm off the anchor in XY (C30 s1000 stalled
+            # 6 s at z 0.18 > lift_z 0.146). Carry fixes XY anyway.
+            if self._xyz_close(ee, target) or float(ee[2]) >= float(self.lift_z):
                 self.stage = STAGE_CARRY
                 self.timer_s = 0.0
 

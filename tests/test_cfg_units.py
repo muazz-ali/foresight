@@ -16,7 +16,6 @@ def test_phase0_yaml_loads_si_keys():
     ga = cfg["robot"]["gripper_actuator"]
     assert ga["v_finger_m_s"] == pytest.approx(0.05)
     assert ga["t_cmd_s"] == pytest.approx(0.030)
-    assert ga["t_force_s"] == pytest.approx(0.050)
     assert cfg["scene"]["max_object_width_m"] == pytest.approx(0.070)
     assert cfg["scene"]["min_aim_z_above_table_m"] == pytest.approx(0.015)
     assert cfg["state_machine_params"]["grasp_xyz_ok_m"] == pytest.approx(
@@ -25,7 +24,7 @@ def test_phase0_yaml_loads_si_keys():
     assert cfg["state_machine_params"]["close_xy_ok_m"] == pytest.approx(0.002)
     assert cfg["state_machine_params"]["robot_speed_max_m_s"] == pytest.approx(2.5)
     assert cfg["state_machine_params"]["max_aim_ahead_s"] == pytest.approx(0.40)
-    assert "policy_look_ahead_s" not in cfg["state_machine_params"]
+    assert cfg["state_machine_params"]["policy_look_ahead_s"] == pytest.approx(0.25)
     assert cfg["state_machine_params"]["home_radius_m"] == pytest.approx(0.10)
     assert cfg["state_machine_params"]["move_up_above_container_m"] == pytest.approx(0.15)
     assert cfg["state_machine_params"]["release_below_rim_m"] == pytest.approx(0.01)

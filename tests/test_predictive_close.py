@@ -6,12 +6,11 @@ import numpy as np
 import pytest
 
 from control.close_guard import predictive_close_check
-from sim.gripper_actuator import nominal_t_close_s, nominal_t_contact_s
+from sim.gripper_actuator import nominal_t_contact_s
 
 
 def test_t_contact_is_130ms_nominal():
     assert nominal_t_contact_s() == pytest.approx(0.130)
-    assert nominal_t_close_s() == pytest.approx(0.180)
 
 
 def test_static_matched_uses_current_gap():

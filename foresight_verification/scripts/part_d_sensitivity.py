@@ -5,7 +5,7 @@ No training. No Isaac. Writes:
   foresight_verification/partials/part_d.json
   foresight_verification/partials/part_d.md
 
-Reuses the same observation build as eval/probe_cond_gain.py
+Reuses the same observation build as collection/oct_experiments/eval/probe_cond_gain.py
 (pack_proprio + cond_to_model + action_from_model). Perturbations are in
 raw metres / m/s *before* the policy's internal normalization.
 """

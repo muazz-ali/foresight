@@ -43,7 +43,7 @@ def load_cfg() -> dict:
 
 @pytest.fixture
 def cfg() -> dict:
-    """Shipped yaml (house throw + GT weld grasp)."""
+    """Shipped yaml (house throw + physics grasp)."""
     return load_cfg()
 
 
@@ -87,7 +87,7 @@ def test_object_inside_base_circle_goes_home(sm):
     assert cmd.stage == STAGE_APPROACH
 
 
-def test_lead_collapses_to_pad_when_on_top(sm):
+def test_lead_collapses_to_zero_when_on_top(sm):
     """Riding the object → horizon is pure lag compensation, not 0.25 s ahead.
 
     This is the v1 bug: a fixed 0.25 s lead parks the hand ``0.25 * v`` in front
@@ -98,7 +98,7 @@ def test_lead_collapses_to_pad_when_on_top(sm):
         vel = np.array([speed, 0.0, 0.0])
         ee_on_top = obj.copy()
         lead = sm._intercept_lead_s(ee_on_top, obj, vel)
-        assert lead == pytest.approx(sm.robot_approach_pad_s, abs=1e-6), f"speed {speed}"
+        assert lead == pytest.approx(0.0, abs=1e-6), f"speed {speed}"
 
 
 def test_delayed_ride_aims_at_p_now_not_base_tau(sm):
@@ -140,10 +140,9 @@ def test_inside_close_box_closes_and_holds_the_hand(sm):
     vel = np.array([0.30, 0.0, 0.0])
     obj = np.array([0.55, 0.0, 0.036])
     ee = obj + np.array([0.0015, -0.0015, 0.0])
-    sm._prev_ee = ee.copy()
     cmd = sm.step(
         _state(obj, vel), ee, sm._down_quat,
-        delta_meas_s=0.0, ee_vel=np.zeros(3),
+        delta_meas_s=0.0, ee_vel=vel.copy(),  # riding: speeds match (close gate)
     )
     assert cmd.stage == STAGE_CLOSE
     assert cmd.position[0] == pytest.approx(float(ee[0]), abs=1e-6)
@@ -241,7 +240,7 @@ def _far_chase_cmd(sm, delta):
 
 
 def test_far_chase_same_formula_for_zero_and_delayed(sm):
-    """Δ=0 and Δ>0 far chase both aim at p_now + v·(travel + pad).
+    """Δ=0 and Δ>0 far chase both aim at p_now + v·travel.
 
     Why: a Δ=0-only +dt lead made Δ=0 cells run different code from Δ>0.
     """
@@ -289,7 +288,7 @@ def test_start_chases_on_the_first_step(sm):
 
 
 def test_lead_is_capped_at_lookahead_when_far(sm):
-    """Far away → the yaml look-ahead cap binds (plus approach pad, no +dt).
+    """Far away → the yaml look-ahead cap binds (no +dt).
 
     Hand at 2.5 m/s needs >1.0 m of travel before the 400 ms cap binds.
     """
@@ -298,7 +297,7 @@ def test_lead_is_capped_at_lookahead_when_far(sm):
     assert sm.max_aim_ahead_s == pytest.approx(0.40, abs=1e-9)
     for speed in (0.20, 0.40, 0.80):
         lead = sm._intercept_lead_s(ee, obj, np.array([0.0, speed, 0.0]))
-        assert lead == pytest.approx(sm.max_aim_ahead_s + sm.robot_approach_pad_s, abs=1e-6)
+        assert lead == pytest.approx(sm.max_aim_ahead_s, abs=1e-6)
 
 
 def test_approach_aims_ahead_of_a_moving_object(sm):
@@ -374,14 +373,19 @@ def test_close_requires_xy_settle_2mm(sm):
     assert sm.step(_state(obj, vel), tight, sm._down_quat).stage == STAGE_CLOSE
 
 
-def test_inside_2mm_closes_even_if_speeds_differ(sm):
-    """The 2 mm box is the close. A hand already there does not wait on speed."""
+def test_inside_2mm_waits_until_speeds_match(sm):
+    """Lock-v1 close: in the 2 mm box but |Δv| > 1.39 cm/s → keep riding; matched → close.
+
+    Without this gate (9468ab8) C30 |Δv| at close went 0.99 → 1.76 cm/s (p95 1.88 > 1.39).
+    """
     sm.stage = STAGE_APPROACH
     obj = np.array([0.55, 0.0, 0.036])
     vel = np.zeros(3)
     zg = sm._update_z_grasp(obj.copy(), obj)
     ee = np.array([obj[0] - 0.001, obj[1], zg])
     sm._prev_ee = ee - np.array([0.05, 0.0, 0.0]) * sm.dt  # hand still at ~5 cm/s
+    assert sm.step(_state(obj, vel), ee, sm._down_quat).stage == STAGE_APPROACH
+    sm._prev_ee = ee.copy()  # hand stopped with the object
     assert sm.step(_state(obj, vel), ee, sm._down_quat).stage == STAGE_CLOSE
 
 
@@ -398,7 +402,6 @@ def test_close_rides_object_xy(sm):
     assert cmd.stage == STAGE_CLOSE
     assert cmd.gripper_open == 0.0
     # Physics: coast until fingers shut; free only after finger_close_s.
-    assert sm.physics_grasp
     assert not cmd.attach_object and cmd.kinematic_object
     # Hold ee XY — forecast(tau) snap jerked s1003 off-center.
     assert cmd.position[0] == pytest.approx(float(ee[0]), abs=1e-6)
@@ -508,14 +511,16 @@ def test_chase_gate_is_measured_against_the_object_not_the_aim(sm):
     assert sm.grasp_err_xy is not None and sm.grasp_err_xy < 1e-6
 
 
-def test_close_does_not_wait_for_a_speed_sample(sm):
-    """Inside 2 mm the fingers close on that step, even with no hand-speed sample yet."""
+def test_close_waits_for_a_speed_sample(sm):
+    """No hand-speed sample yet (first tick) → the speed gate cannot pass: no close."""
     sm.stage = STAGE_APPROACH
     obj = np.array([0.55, 0.0, 0.03])
     vel = np.array([0.30, 0.0, 0.0])
     zg = sm._update_z_grasp(obj.copy(), obj)
     ee = np.array([obj[0], obj[1], zg])
     sm._prev_ee = None
+    assert sm.step(_state(obj, vel), ee, sm._down_quat).stage == STAGE_APPROACH
+    _riding(sm, ee, vel)
     assert sm.step(_state(obj, vel), ee, sm._down_quat).stage == STAGE_CLOSE
 
 
@@ -706,7 +711,6 @@ def test_slip_goes_home(sm):
 
 def test_wrist_depth_cannot_override_gt_z(cfg):
     """Wrist depth must not replace Z gate (seed-260 stuck-arm / early-close bug)."""
-    cfg["state_machine_params"]["close_depth_m"] = 0.08
     sm = PickPlaceStateMachine(cfg, dt=float(cfg["sim"]["dt"]))
     sm.set_box_poses(CARRY, drop_pos=DROP)
     obj = np.array([0.55, 0.0, 0.03])
@@ -827,3 +831,29 @@ def test_slip_check_uses_hand_at_observation_time(sm):
     far = ees[-1 - k] + np.array([0.0, -0.15, -0.10])
     cmd = sm.step(_state(far, np.zeros(3)), ees[-1] + [0, 0.40 * sm.dt, 0], sm._down_quat, delta_meas_s=delta)
     assert cmd.stage != STAGE_CARRY
+
+
+def test_slip_flag_labels_grasp_slip_not_timeout():
+    """mode2 s110009: slip in lift → go home (stage 7 > placed) read as "timeout"."""
+    from sim.success import classify_failure
+
+    kw = dict(success=False, max_stage=STAGE_HOME, object_z_min=0.0235, object_z_max=0.0325,
+              object_z_end=0.028, z_lift_min=0.12)
+    assert classify_failure(**kw) == "timeout"
+    assert classify_failure(**kw, slipped=True) == "grasp-slip"
+
+
+def test_lift_done_at_lift_height_even_if_xy_is_off(sm):
+    """C30 s1000: elbow at its limit near the base, hand 3.3 cm off the anchor in XY
+    but above lift_z → go carry, do not stall in LIFT until the episode ends."""
+    sm.stage = STAGE_LIFT
+    sm.lift_z = 0.146
+    sm._lift_anchor = np.array([0.265, -0.037, 0.026])
+    ee = np.array([0.298, -0.041, 0.180])
+    obj = ee - np.array([0.0, 0.0, 0.003])
+    assert sm.step(_state(obj, np.zeros(3)), ee, sm._down_quat).stage == STAGE_CARRY
+    # Still low and off → keep lifting.
+    sm.stage = STAGE_LIFT
+    sm._lift_anchor = np.array([0.265, -0.037, 0.026])
+    low = np.array([0.298, -0.041, 0.10])
+    assert sm.step(_state(low - [0, 0, 0.003], np.zeros(3)), low, sm._down_quat).stage == STAGE_LIFT

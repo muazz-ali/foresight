@@ -6,7 +6,7 @@ the target coasts on a clear straight path at the episode speed, distractors
 stay still. Language names the target. Throw path stays on ``scripts/run_phase0.py``.
 
   conda activate dynamicVLA_isaac
-  python scripts/run_mode2.py -n 8 --seed 41 --speeds 0 0.1 0.2 0.3 --headless --enable_cameras
+  python scripts/run_mode2.py -n 8 --seed 41 --speeds 0 0.1 0.2 --headless --enable_cameras
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         nargs="+",
         default=[0.0],
-        help="Target speeds (m/s), cycled over episodes, e.g. 0 0.1 0.2 0.3. "
+        help="Target speeds (m/s), cycled over episodes, e.g. 0 0.1 0.2 (Mode 2 is 0–0.2 m/s). "
         "Distractors stay still.",
     )
     p.add_argument("--save", action="store_true", default=True)
@@ -136,7 +136,7 @@ def run(args, scene, sm) -> dict:
                     float(args.delta)
                     if args.delta is not None
                     else float(
-                        getattr(sm, "policy_look_ahead_s", sm.max_aim_ahead_s)
+                        sm.policy_look_ahead_s
                     )
                 ),
             )
@@ -184,6 +184,7 @@ def run(args, scene, sm) -> dict:
             schema=sm.stage_schema,
             off_table=bool(meta.get("off_table", False)),
             abort_reason=meta.get("abort_reason"),
+            slipped=bool(meta.get("slipped", False)),
         )
         if err:
             failure = "safety-abort"

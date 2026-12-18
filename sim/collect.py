@@ -210,8 +210,7 @@ def run_episode(
     """Run one scripted episode. Returns (episode_arrays, meta).
 
     ``delta`` is the pack look-ahead for future XY — not the state machine's
-    ``max_aim_ahead_s``. Default is ``policy_look_ahead_s`` when present, else
-    ``max_aim_ahead_s``.
+    ``max_aim_ahead_s``. Default is ``sm.policy_look_ahead_s``.
 
     B1 oracle: pass ``obs_delay_s`` (cell Δ). The state machine then only sees GT at
     t−Δ via ``ObsDelayBuffer``; motions still run the same tick. ``forecast_off``
@@ -221,7 +220,7 @@ def run_episode(
     Stops at the "done" stage or the step cap. Does not judge success.
     """
     if delta is None:
-        delta = float(getattr(sm, "policy_look_ahead_s", sm.max_aim_ahead_s))
+        delta = float(sm.policy_look_ahead_s)
     meta = scene.reset_episode(seed=seed, speed=speed)
     meta["language"] = default_language(
         meta.get("category"),
@@ -346,10 +345,7 @@ def run_episode(
     # Phase 3 timing: last-cm reflex (opt-in). Default off until catch rate is
     # proven with it on; set state_machine_params.use_reflex: true to enable.
     reflex = None
-    sm_cfg = scene.cfg.get("state_machine_params", {}) if isinstance(scene.cfg, dict) else {}
-    want_reflex = bool(sm_cfg.get("use_reflex", False)) and bool(
-        getattr(sm, "physics_grasp", False)
-    )
+    want_reflex = bool(scene.cfg["state_machine_params"]["use_reflex"])
     if want_reflex:
         from control import ReflexClose
 
@@ -367,41 +363,29 @@ def run_episode(
     # (if apply_delta_delay_to_robot) hold motions until apply_at = t0 + applied_Δ.
     # Old-frame path: Δ ages the state machine's observations; do NOT also hold the arm.
     delay = None
-    ct = scene.cfg.get("claim_timing", {}) if isinstance(scene.cfg, dict) else {}
-    ct = ct if isinstance(ct, dict) else {}
-    use_obs_delay = obs_delay_s is not None or bool(
-        ct.get("enabled_noise_on_replan", False)
-    )
+    ct = scene.cfg["claim_timing"]
+    use_obs_delay = obs_delay_s is not None or bool(ct["enabled_noise_on_replan"])
     delta_true_s = float(obs_delay_s) if obs_delay_s is not None else float(
-        ct.get("eval_delta_s", 0.0) or 0.0
+        ct["eval_delta_s"] or 0.0
     )
-    if bool(ct.get("delay_enabled", False)) and not use_obs_delay:
+    if bool(ct["delay_enabled"]) and not use_obs_delay:
         from control import DelayInjection
 
         delay = DelayInjection.from_cfg(scene.cfg, seed=int(seed))
     enforce_apply = (
         bool(delay is not None)
-        and bool(ct.get("apply_delta_delay_to_robot", False))
+        and bool(ct["apply_delta_delay_to_robot"])
         and not use_obs_delay
     )
-    use_noisy = bool(ct.get("use_noisy_gt", False))
-    # Close is the 2 mm box. No separate speed gate.
-    close_guard = False
+    close_guard = bool(getattr(sm, "close_speed_gate", False))
     meta["claim_timing"] = bool(delay is not None) or bool(use_obs_delay)
     meta["enforce_apply_at"] = bool(enforce_apply)  # = apply_delta_delay_to_robot
     meta["apply_delta_delay_to_robot"] = bool(enforce_apply)
-    meta["use_noisy_gt"] = bool(use_noisy)
     meta["close_speed_guard"] = bool(close_guard)
     meta["obs_delay_buffer"] = bool(use_obs_delay)  # = enabled_noise_on_replan
     meta["enabled_noise_on_replan"] = bool(use_obs_delay)
     meta["obs_delay_s"] = float(delta_true_s) if use_obs_delay else None
     meta["forecast_off"] = bool(forecast_off)
-
-    noisy_filt = None
-    if use_noisy:
-        from perception.noisy_gt import WindowedCVFilter
-
-        noisy_filt = WindowedCVFilter(dt=float(scene.dt))
 
     from sim.state_machine import STAGE_CLOSE
 
@@ -415,8 +399,8 @@ def run_episode(
 
         obs_buf = ObsDelayBuffer(dt=float(scene.dt))
         delta_meas = DeltaMeasSampler(
-            noise_std_s=float(ct.get("delta_meas_noise_s", 0.005)),
-            replan_period_s=float(ct.get("replan_meas_noise_s", 0.33)),
+            noise_std_s=float(ct["delta_meas_noise_s"]),
+            replan_period_s=float(ct["replan_meas_noise_s"]),
             seed=int(seed) + 3,
         )
         # Fixed 1 mm hand-eye offset, random direction, fixed for this episode.
@@ -615,31 +599,14 @@ def run_episode(
 
         # Log post-step state (world after action).
         state2 = scene.get_object_state()
-        if cmd.attach_object and scene.weld_grasp:
-            state2.velocity = np.zeros(3, dtype=np.float64)
         ee_pos2, ee_quat2 = scene.get_ee_pose()
         t0_log = float(getattr(scene, "last_capture_t0", state2.timestamp))
-
-        pack_state = state2
-        if noisy_filt is not None:
-            from perception.noisy_gt import add_gt_noise, measure_noise_std
-
-            rng = np.random.default_rng(int(seed) + t)
-            std = measure_noise_std(ee_pos2, state2.position)
-            noisy = add_gt_noise(state2, rng, pos_std=std)
-            filt_st = noisy_filt.step(
-                float(state2.timestamp),
-                noisy.position[:2],
-                plane_z=float(state2.position[2]),
-            )
-            if filt_st is not None:
-                pack_state = filt_st
 
         # Pack height: depth latch (p_hat_z) when enabled; else state-machine aim z_grasp.
         p_hat_z = getattr(sm, "p_hat_z", None)
         if p_hat_z is None:
             p_hat_z = getattr(sm, "z_grasp", None)
-        cond = conditioning_vector(pack_state, delta=pack_delta, p_hat_z=p_hat_z)
+        cond = conditioning_vector(state2, delta=pack_delta, p_hat_z=p_hat_z)
 
         log["stage"].append(cmd.stage)
         log["holding"].append(float(cmd.attach_object))

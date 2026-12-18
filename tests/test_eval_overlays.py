@@ -26,13 +26,17 @@ sys.modules["eval_policy"] = ep
 _spec.loader.exec_module(ep)
 
 DT = 0.04
+from interfaces.config import load_yaml  # noqa: E402
+
+_SIM = load_yaml(ROOT / "sim" / "phase0_cfg.yaml")
 
 
 class FakeScene:
     def __init__(self, substep=False, cfg_extra=None):
         self.cfg = {"state_machine_params": {"episode_max_s": 1.0},
-                    "robot": dict(cfg_extra or {})}
-        self.dt, self.weld_grasp, self.t = DT, False, 0.0
+                    "robot": {"init_pose": _SIM["robot"]["init_pose"], **(cfg_extra or {})},
+                    "claim_height": _SIM["claim_height"], "scene": _SIM["scene"]}
+        self.dt, self.t = DT, 0.0
         self.targets, self.substep_calls, self.releases = [], 0, 0
         self.obj_pos = [0.6, 0.0, 0.03]
         if substep:  # mimic the planned scene.step(..., substep_cb=None)

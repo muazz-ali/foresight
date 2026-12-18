@@ -3,8 +3,6 @@
 # Claim path: Δ is measured per cycle (baked into p̂); pack stays 4-D.
 # Claim chunk sizes (set at train/eval CLI when you run Step 6 — not auto here):
 #   chunk_size = 25, n_action_steps = 10
-repo_id: foresight/p1          # hint only — pass --repo-id on the CLI
-dataset_root: null             # hint only — pass --dataset-root on the CLI
 pretrained: lerobot/smolvla_base  # start weights (public SmolVLA)
 steps: 20000                   # how many train steps
 batch_size: 32                 # samples per step (V2 recipe)
@@ -16,10 +14,8 @@ n_action_steps: 10
 log_every: 50                  # train loss mean every N steps
 eval_every: 100                # held-out val loss every N steps (0 = skip)
 val_fraction: 0.05             # hold out every N-th episode (N≈1/fraction); 0 = no val
-# Look-ahead Δ in seconds: "where will the object be this far ahead?"
-# Train, collect, and eval must use the same value.
-delta_min: 0.25
-delta_max: 0.25
+# Look-ahead Δ is NOT set here: it is state_machine_params.policy_look_ahead_s
+# in sim/cfg/state_machine.yaml (one value for collect, train, and eval).
 # Noise added during training only (V2 recipe, Oct 2026).
 # Object numbers: about the real tracker error, no more. Too much noise here
 # makes the hand pose the better predictor and the model copies its hand.
