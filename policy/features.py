@@ -82,13 +82,14 @@ def make_features(*, include_aux: bool = True, include_pointing: bool = False) -
             "shape": (ACTION_DIM,),
             "names": ACTION_NAMES,
         },
+        # mp4, not PNG: 1.3 vs 60 MB/episode, PSNR 42–44 dB (2026-12-19, Mode 2 smoke).
         "observation.images.static_cam": {
-            "dtype": "image",
+            "dtype": "video",
             "shape": (IMG_H, IMG_W, 3),
             "names": ["height", "width", "channel"],
         },
         "observation.images.wrist_cam": {
-            "dtype": "image",
+            "dtype": "video",
             "shape": (IMG_H, IMG_W, 3),
             "names": ["height", "width", "channel"],
         },
@@ -169,9 +170,22 @@ def _stem(name: str | None, fallback: str) -> str:
     return "".join(ch for ch in raw if ch.isalpha()) or fallback
 
 
+def _compose_cfg() -> dict:
+    data = _load_instructions()
+    return (data.get("compose") or {}) if isinstance(data, dict) else {}
+
+
 def object_key(name: str | None) -> str:
     """Map a category or a full sentence onto a template key."""
     low = (name or "").strip().lower()
+    # Compose phrases first, longest first ("block that is red" before any short match).
+    phrases = sorted(
+        ((ph.lower(), k) for k, lst in (_compose_cfg().get("names") or {}).items() for ph in lst),
+        key=lambda x: -len(x[0]),
+    )
+    for ph, k in phrases:
+        if f" {ph} " in f" {low.replace(',', ' ').replace('.', ' ').replace('?', ' ')} ":
+            return k
     # Mode 2: ``cube_red`` folder or "Grasp the red cube …"
     for color in _CUBE_COLORS:
         token = f"cube_{color}"
@@ -204,13 +218,23 @@ def container_word(name: str | None) -> str:
 def _format_task(obj_key: str, ctr_word: str, *, seed: int | None) -> str:
     """One random wording for this object + container. Noun stays in the sentence."""
     data = _load_instructions()
+    rng = __import__("random").Random(
+        None if seed is None else int(seed)
+    )
+    comp = _compose_cfg()
+    names = (comp.get("names") or {}).get(obj_key)
+    if names:
+        ctrs = (comp.get("containers") or {}).get(ctr_word) or [ctr_word]
+        w = {k: rng.choice(list(comp[k])) for k in ("pick", "place", "prep")}
+        return str(rng.choice(list(comp["patterns"]))).format(
+            obj=rng.choice(list(names)), ctr=rng.choice(list(ctrs)), prep=w["prep"],
+            pick=w["pick"], place=w["place"],
+            Pick=w["pick"][:1].upper() + w["pick"][1:], Place=w["place"][:1].upper() + w["place"][1:],
+        )
     templates = (data.get("templates") or {}) if isinstance(data, dict) else {}
     lines = templates.get(obj_key) or templates.get("default") or []
     if not lines:
         return f"Pick the {obj_key} and place it in the {ctr_word}."
-    rng = __import__("random").Random(
-        None if seed is None else int(seed)
-    )
     line = str(rng.choice(list(lines)))
     return line.format(object=obj_key, container=ctr_word)
 
@@ -229,7 +253,7 @@ def default_language(
     """
     obj = object_key(object_category)
     if seed is None:
-        seed = hash(obj) & 0xFFFF
+        seed = __import__("zlib").crc32(obj.encode()) & 0xFFFF  # str hash() changes per process
     return _format_task(obj, container_word(container_category), seed=seed)
 
 

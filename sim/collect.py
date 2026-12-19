@@ -242,6 +242,8 @@ def run_episode(
         scene.get_carry_pose(),
         drop_pos=scene.get_drop_target(),
         box_half_xy=None if box_size is None else 0.5 * np.asarray(box_size, dtype=np.float64)[:2],
+        round_footprint=getattr(scene, "_container_usd", None) is None
+        or scene._container_usd.parent.name.lower() != "box",
     )
     # Clip intercept aims inside the table, inset by the ee-off-table margin,
     # and outside the robot-base keepout so DiffIK cannot overshoot into abort.

@@ -557,6 +557,12 @@ def test_in_container_uses_box_footprint_when_size_given(sm):
     # Ellipse: the AABB corner is outside (a round bowl's corner is table).
     assert not sm._in_container(c + [0.9 * inner[0], 0.9 * inner[1], 0.0])
     assert sm.place_xy_tol == pytest.approx(float(np.max(inner)))
+    # A box (not round): the full inner rectangle; smoke 2026-12-19 onion rolled to a corner.
+    sm.set_box_poses(CARRY, drop_pos=DROP, box_half_xy=half, round_footprint=False)
+    assert sm._in_container(c + [0.9 * inner[0], 0.9 * inner[1], 0.0])
+    assert not sm._in_container(c + [0.0, inner[1] + 1e-3, 0.0])
+    assert sm.place_xy_tol >= float(np.hypot(*(0.9 * inner)))
+    sm.set_box_poses(CARRY, drop_pos=DROP, box_half_xy=half)
     # No size → back to the arrival ball.
     sm.set_box_poses(CARRY, drop_pos=DROP)
     assert sm.place_xy_tol == pytest.approx(sm.arrived_m)

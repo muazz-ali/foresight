@@ -777,6 +777,10 @@ class Phase0Scene:
                 if ctr is not None and len(ctr) >= 2:
                     bowl_kw["container_x"] = float(ctr[0])
                     bowl_kw["container_y"] = float(ctr[1])
+                if int(cfg["scene"].get("mode", 1)) == 2:
+                    # Wider Y band: 30 cm/s needs a 45 cm path (offline 2026-12-19: ±0.14 → ~10%
+                    # of seeds fit, ±0.25 → 80%). Mode 1 keeps the locked default.
+                    bowl_kw["play_y_half"] = float(_require(cfg, "scene", "mode2_play_y_half_m"))
                 layout = compute_play_layout(
                     cand.table_bbox_min_w,
                     cand.table_bbox_max_w,
@@ -1350,24 +1354,29 @@ class Phase0Scene:
         ctr_xy = None if self.container is None else self._container_pos[:2]
         # Catch box = play band with X capped inside reach (play band runs to the table rim).
         (bx0, bx1), (by0, by1) = self._xy_bounds
+        # Static camera sees x ≤ ~0.84 m (smoke 2026-12-14: 5/137 targets out of frame at t0).
+        bx1 = min(float(bx1), float(_require(self.cfg, "scene", "mode2_spawn_x_max_m")))
+        xyb = ((float(bx0), bx1), (float(by0), float(by1)))
         reach_bounds = (
             (float(bx0), min(float(bx1), float(_require(self.cfg, "scene", "mode2_reach_x_max_m")))),
             (float(by0), float(by1)),
         )
         reach_from_s = float(_require(self.cfg, "scene", "mode2_reach_entry_s"))
+        n_lo, n_hi = (int(n) for n in sc["mode2_n_on_table"])
+        n_on_table = int(rng.integers(n_lo, n_hi + 1))
         heading = np.zeros(2, dtype=np.float64)
         layout = None
         n_redraw = 0
         for attempt in range(int(sc["mode2_max_layout_redraws"])):
             layout = mode2_randomize(
                 seed=int(seed) + 7919 * attempt,
-                xy_bounds=self._xy_bounds,
+                xy_bounds=xyb,
                 table_z=float(self._table_z),
                 half_heights=sit_h,
                 spawn_pad=float(self._spawn_xy_pad),
                 container_xy=ctr_xy,
                 colors=tuple(self._categories),
-                n_on_table=int(sc["mode2_n_on_table"]),
+                n_on_table=n_on_table,
                 must_include=force,
                 min_separation_m=float(sc["mode2_min_separation_m"]),
                 container_clearance_m=float(sc["mode2_container_clearance_m"]),
@@ -1381,7 +1390,7 @@ class Phase0Scene:
                 start_xy=layout["poses"][tgt][:2],
                 speed=speed,
                 horizon_s=horizon,
-                xy_bounds=self._xy_bounds,
+                xy_bounds=xyb,
                 obstacles_xy=others,
                 clearance_m=float(sc["mode2_path_clearance_m"]),
                 container_xy=ctr_xy,

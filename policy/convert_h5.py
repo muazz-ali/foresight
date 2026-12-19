@@ -190,7 +190,7 @@ def convert_episodes(
         features=features,
         root=root,
         robot_type="franka",
-        use_videos=False,
+        use_videos=True,
         image_writer_threads=4,
     )
     # Sidecar for later skip/merge: one line per saved episode → source H5.

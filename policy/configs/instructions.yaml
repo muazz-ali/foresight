@@ -125,6 +125,40 @@ templates:
     - "Take the {object} and set it in the {container}."
     - "Lift the {object} and drop it in the {container}."
 
+# Mode 2 compositional wording (policy.features._compose). One random pick from each
+# list → thousands of sentences, so no fixed phrase can be memorized. Every phrase in
+# `names` must name exactly one object (never "box"/"bowl", never a bare colour) and is
+# also how object_key reads a saved sentence back.
+compose:
+  names:
+    cube_red: ["red cube", "red block", "cube that is red", "block that is red"]
+    cube_blue: ["blue cube", "blue block", "cube that is blue", "block that is blue"]
+    cube_green: ["green cube", "green block", "cube that is green", "block that is green"]
+    cube_yellow: ["yellow cube", "yellow block", "cube that is yellow", "block that is yellow"]
+    egg: ["egg"]
+    kiwi: ["kiwi", "kiwi fruit", "brown kiwi"]
+    lemon: ["lemon", "yellow lemon"]
+    lime: ["lime", "green lime", "small lime"]
+    onion: ["onion"]
+  containers:
+    bowl: ["bowl", "round bowl"]
+    box: ["box", "open box"]
+  pick: ["pick up", "grab", "grasp", "take", "get", "lift"]
+  place: ["put", "place", "drop", "set"]
+  prep: ["in", "into", "inside"]
+  patterns:
+    - "{Pick} the {obj} and {place} it {prep} the {ctr}."
+    - "{Place} the {obj} {prep} the {ctr}."
+    - "Please {pick} the {obj} and {place} it {prep} the {ctr}."
+    - "Could you {pick} the {obj} and {place} it {prep} the {ctr}?"
+    - "{Pick} the {obj}, then {place} it {prep} the {ctr}."
+    - "The {obj} goes {prep} the {ctr}."
+    - "I want the {obj} {prep} the {ctr}."
+    - "Move the {obj} to the {ctr}."
+    - "Find the {obj} and {place} it {prep} the {ctr}."
+    - "{Pick} the {obj} and {place} it {prep} the {ctr}"
+    - "{pick} the {obj} and {place} it {prep} the {ctr}"
+
 # Prefer these container words in templates.
 containers:
   bowl: bowl

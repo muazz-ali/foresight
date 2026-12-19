@@ -23,6 +23,9 @@ if [[ "${NO_EARLY_STOP:-}" == "1" ]]; then
 else
   ES_FLAG=()
 fi
+# C30_WAIVER="reason": waives only the C30 median |dv| bar (GATES.md §1).
+WAIVER_FLAG=()
+[[ -n "${C30_WAIVER:-}" ]] && WAIVER_FLAG=(--c30-waiver "$C30_WAIVER")
 mkdir -p "$OUT/logs"
 
 # Freeze first (no Isaac).
@@ -51,7 +54,7 @@ if [[ "$PHASE" == "all" || "$PHASE" == "c30" || "$PHASE" == "delay-check" || "$P
   CUDA_VISIBLE_DEVICES=0 $PY $ROOT/eval/run_b1_grid.py \
     --headless --enable_cameras --device cuda:0 \
     --role unseen --phase c30 --object egg --seed-start 0 --seed-end 9 \
-    "${MP4_FLAG[@]}" \
+    "${MP4_FLAG[@]}" "${WAIVER_FLAG[@]}" \
     -o "$OUT" 2>&1 | tee "$OUT/logs/c30.log"
   CUDA_VISIBLE_DEVICES=0 $PY $ROOT/eval/run_b1_grid.py \
     --headless --enable_cameras --device cuda:0 \

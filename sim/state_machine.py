@@ -218,6 +218,7 @@ class PickPlaceStateMachine:
         # "In the bowl" is the same box around the bowl center. Release Z is separate.
         self.place_xy_tol = self.arrived_m
         self._box_inner_half_xy: np.ndarray | None = None  # set_box_poses(box_half_xy=...)
+        self._box_round = True  # bowl: inscribed ellipse; box: full inner rectangle
         # Ball around the start pose. Inside it, go-home can finish.
         self.home_radius_m = self._f("home_radius_m")
 
@@ -336,6 +337,7 @@ class PickPlaceStateMachine:
         *,
         drop_pos: np.ndarray | None = None,
         box_half_xy: np.ndarray | None = None,
+        round_footprint: bool = True,
     ) -> None:
         """Carry pose (box XY + clear Z); ``drop_pos`` is inside the box.
 
@@ -344,7 +346,10 @@ class PickPlaceStateMachine:
         ``box_half_xy``: container half-size (m, axis-aligned). Given → "in the box"
         is the ellipse inscribed in its inner footprint, not the 3 cm arrival ball
         (smoke 2026-12-13: fruit rolled 3–8 cm inside a 24×12 cm box, never finished).
+        ``round_footprint=False`` (a box): the full inner rectangle instead — smoke
+        2026-12-19: onion rolled to a box corner (ellipse 1.02) and timed out.
         """
+        self._box_round = bool(round_footprint)
         if box_half_xy is None:
             self._box_inner_half_xy = None
             self.place_xy_tol = self.arrived_m
@@ -352,7 +357,8 @@ class PickPlaceStateMachine:
             inner = np.asarray(box_half_xy, dtype=np.float64).reshape(2) - BOX_WALL_M
             self._box_inner_half_xy = np.maximum(inner, self.arrived_m)
             # Success radius (sim/success.py) never stricter than this stage gate.
-            self.place_xy_tol = float(np.max(self._box_inner_half_xy))
+            h = self._box_inner_half_xy
+            self.place_xy_tol = float(np.max(h) if self._box_round else np.hypot(*h))
         p = np.asarray(carry_pos, dtype=np.float64).reshape(3)
         q = self._down_quat.copy() if quat_wxyz is None else np.asarray(
             quat_wxyz, dtype=np.float64
@@ -830,7 +836,7 @@ class PickPlaceStateMachine:
         """True when the object's XY is over the box. This is the "it landed" check for stages 7 and 8."""
         if self._box_inner_half_xy is not None:
             d = (np.asarray(obj[:2], dtype=np.float64) - self.carry_pose[:2]) / self._box_inner_half_xy
-            return bool(float(d @ d) <= 1.0)
+            return bool(float(d @ d) <= 1.0) if self._box_round else bool(np.abs(d).max() <= 1.0)
         return float(np.linalg.norm(obj[:2] - self.carry_pose[:2])) < self.place_xy_tol
 
     # ------------------------------------------------------------------ core state machine logic 

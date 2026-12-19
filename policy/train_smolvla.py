@@ -252,6 +252,7 @@ def train(args: argparse.Namespace) -> Path:
         root=root,
         episodes=use_eps,
         delta_timestamps=delta_timestamps,
+        video_backend="pyav",  # torchcodec cannot load: FFmpeg 4–7 libs missing in this env
     )
 
     def _frames_for(eps: list[int]) -> list[int]:

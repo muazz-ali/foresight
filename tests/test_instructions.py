@@ -39,3 +39,21 @@ def test_paraphrase_does_not_turn_tangerine_into_orange():
     )
     assert "tangerine" in text.lower()
     assert "box" in text.lower()
+
+
+def test_mode2_compose_round_trips_and_varies():
+    """Every composed sentence reads back to the same object + container, and wording varies."""
+    from policy.features import container_word, object_key, paraphrase_task
+    from sim.mode2_layout import MODE2_CATEGORIES
+
+    for key in MODE2_CATEGORIES:
+        for ctr in ("bowl", "box"):
+            seen = set()
+            for i in range(200):
+                s = default_language(key, ctr, seed=i)
+                assert object_key(s) == key, s
+                assert container_word(s) == ctr, s
+                p = paraphrase_task(s, seed=i + 1)
+                assert object_key(p) == key and container_word(p) == ctr, (s, p)
+                seen.add(s)
+            assert len(seen) >= 100, (key, ctr, len(seen))

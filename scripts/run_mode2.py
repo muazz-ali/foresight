@@ -51,7 +51,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         nargs="+",
         default=[0.0],
-        help="Target speeds (m/s), cycled over episodes, e.g. 0 0.1 0.2 (Mode 2 is 0–0.2 m/s). "
+        help="Target speeds (m/s), cycled over episodes, e.g. 0 0.1 0.2 0.3 (Mode 2 is 0–0.3 m/s). "
         "Distractors stay still.",
     )
     p.add_argument("--save", action="store_true", default=True)

@@ -78,7 +78,7 @@ def test_mode2_yaml_overrides_shared_defaults():
     ]
     assert "beer" not in sc["object_categories"] and "bottle" not in sc["object_categories"]
     assert sc["tip_roll_categories"] == []
-    assert sc["mode2_n_on_table"] == 3
+    assert list(sc["mode2_n_on_table"]) == [1, 3]
     assert sc["mode2_look_alike"] is True
     assert sc["mode2_min_separation_m"] == pytest.approx(0.12)
     assert sc["mode2_container_clearance_m"] == pytest.approx(0.15)

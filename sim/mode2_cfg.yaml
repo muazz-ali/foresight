@@ -37,7 +37,8 @@ scene:
   - cube_green
   - cube_yellow
   # Each episode: target + (n − 1) still distractors on the table (rest parked).
-  mode2_n_on_table: 3
+  # [min, max] inclusive, drawn per episode: n = 1 episodes match Mode 1 (lone target).
+  mode2_n_on_table: [1, 3]
   # Distractors from the target's family (cube ↔ cube, fruit ↔ fruit).
   mode2_look_alike: true
   # Layout: min centre–centre gap and keep clear of the bowl.
@@ -54,6 +55,13 @@ scene:
   # From mode2_reach_entry_s to the horizon the target must be inside x ≤ this
   # (static: start inside). Coming-in starts may be farther: ≤ 0.75 + v·entry.
   mode2_reach_x_max_m: 0.75
+  # Play band half-width in Y (Mode 1 keeps 0.14). Offline 2026-12-19, 156 anchors,
+  # 3 objects, 30 cm/s, x ≤ 0.82: ±0.14 → ~10% of seeds have a clear path, ±0.25 → 80%,
+  # ±0.30 → 98%. 0.25 keeps the catch-box corner (0.75, 0.25) at r 0.79 m; every smoke
+  # close was at r ≤ 0.80 (2026-12-13). No-path seeds are skipped (skipped.jsonl), not scored.
+  mode2_play_y_half_m: 0.25
+  # Spawn/path X cap: the static camera sees the table to x ≈ 0.84 m.
+  mode2_spawn_x_max_m: 0.82
   mode2_reach_entry_s: 0.5
 
 # Shorter lift / tighter slip for small objects (defaults otherwise from cfg/).

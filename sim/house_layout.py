@@ -31,6 +31,11 @@ _COLLISION_PAD = 0.25
 # the arm in all 16 cube_yellow smoke episodes (never reached / never got home).
 _ARM_VOLUME_LO = np.array([-0.26, -0.62, 0.05])
 _ARM_VOLUME_HI = np.array([0.86, 0.62, 0.76])
+# A table's own mesh may sit this far above its 'height' attribute (top-plate thickness).
+_TABLE_TOP_SLACK_M = 0.03
+# Its colliders may sit this far above 'height' (typical +0.3–0.5 cm). Coffee_Table_00088
+# had +2.0 cm: objects rode 1 cm high, the fingers dragged → 10/20 smoke fails (2026-12-19).
+_TABLE_COLLIDER_SLACK_M = 0.01
 
 
 # --- small quaternion helpers (wxyz is our convention; scipy wants xyzw) ---
@@ -188,12 +193,13 @@ def find_tables(usd_path: Path, cameras: list[dict]) -> list[TableInfo]:
       - also drop any whose arm work volume (``_ARM_VOLUME_*``) holds other
         furniture or walls (lamps, sofas, chair backs),
       - keep the table only if at least one long-side anchor survives,
+      - drop tables whose own mesh (> 3 cm) or colliders (> 1 cm) rise above 'height',
       - force the bbox top to the table 'height'.
 
     `cameras` items are ``[{name, position}, ...]`` in metres (from
     ``static_camera.position``); only ``position`` is read here.
     """
-    from pxr import Gf, Usd, UsdGeom  # local import: pxr is only needed here
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics  # local import: pxr is only needed here
 
     usd_path = Path(usd_path)
     stage = Usd.Stage.Open(str(usd_path))
@@ -208,6 +214,11 @@ def find_tables(usd_path: Path, cameras: list[dict]) -> list[TableInfo]:
     xform.AddOrientOp().Set(Gf.Quatf(0.7071068, 0.7071068, 0, 0))
 
     bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+    # Colliders may be guide/proxy purpose (invisible cubes).
+    col_cache = UsdGeom.BBoxCache(
+        Usd.TimeCode.Default(),
+        [UsdGeom.Tokens.default_, UsdGeom.Tokens.guide, UsdGeom.Tokens.proxy],
+    )
 
     furniture_root = stage.GetPrimAtPath("/house/furniture")
     structure_root = stage.GetPrimAtPath("/house/structure")
@@ -230,6 +241,19 @@ def find_tables(usd_path: Path, cameras: list[dict]) -> list[TableInfo]:
         height = float(height)
         bbox = bbox_cache.ComputeWorldBound(prim).ComputeAlignedBox()
         bmin, bmax = _bbox_to_np(bbox)
+        # Own mesh rises above the top (2026-12-19 audit: 4/93 tables, 4.6–56 cm frames/rims).
+        if bmax[2] > height + _TABLE_TOP_SLACK_M:
+            continue
+        col_top = max(
+            (
+                _bbox_to_np(col_cache.ComputeWorldBound(q).ComputeAlignedBox())[1][2]
+                for q in Usd.PrimRange(prim)
+                if q.HasAPI(UsdPhysics.CollisionAPI) and q.IsA(UsdGeom.Imageable)
+            ),
+            default=height,
+        )
+        if col_top > height + _TABLE_COLLIDER_SLACK_M:
+            continue
 
         anchors = _make_anchors(bmin, bmax, height)
 

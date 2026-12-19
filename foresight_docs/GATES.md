@@ -24,19 +24,22 @@ bash eval/launch_b1_grid.sh data/eval/B_lock_v2 all
 | Elbow-limit (j7) failures | allowed only in unseen cells; counted and listed in `LOCK.txt` | v1 scope note |
 
 **C30 waiver (written, not silent).** v1 measured median \|Δv\| at close 0.989 cm/s vs the
-0.7 bar while the end-to-end grid scored 99.45%. If v2 repeats this, pass:
+0.7 bar while the end-to-end grid scored 99.45%. If v2 repeats this, run the launcher
+with `C30_WAIVER` (it becomes `--c30-waiver`) into a fresh output dir (a STOP file blocks reruns):
 
 ```bash
---c30-waiver "median |dv| <measured> cm/s > 0.7; end-to-end grid is the gate (v1: 99.45%)"
+C30_WAIVER="median |dv| <measured> cm/s > 0.7; end-to-end grid is the gate (v1: 99.45%)" \
+  bash eval/launch_b1_grid.sh data/eval/B_lock_v2_<date> all
 ```
 
 The flag waives only `dv_close_median_le_0p7`; it is stored as `waived` +
 `waiver_reason` in `c30_prechek.json`. Copy the same line into `LOCK.txt`, then tag
 `expert-lock-v2`.
 
-**Mode 2 expert smoke** (TASKS 4), before the lock: `scripts/run_mode2.py --speeds 0 0.1 0.2`,
-n = 20 per object. Mode 2 is 0–20 cm/s (decided 2026-12-15): at 30 cm/s no table in the
-pool fits a clear 1.5 s path inside reach (needs a band ≥ ~0.91 m), so every 0.3 seed skipped. **PROPOSED** bar: ≥ 18/20 per object at each speed; every failure has
+**Mode 2 expert smoke** (TASKS 4), before the lock: `scripts/run_mode2.py --speeds 0 0.1 0.2 0.3`,
+n = 20 per object. 30 cm/s restored 2026-12-19: Mode 2 play band Y ±0.25 m
+(`mode2_play_y_half_m`) and spawn x ≤ 0.82 m (`mode2_spawn_x_max_m`, static camera
+view); offline 80% of 30 cm/s seeds have a clear path. A seed with no path goes to `skipped.jsonl`, is not scored, and still counts toward `-n` (so ~16 scored per object at 0.3). **PROPOSED** bar: ≥ 18/20 per object at each speed; every failure has
 a label; no "never reached the object".
 
 ## 2. M1 — learned fast tracker (TASKS 8–12)
