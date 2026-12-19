@@ -76,9 +76,17 @@ DEFAULT_FPS = 30  # = 1/dt of sim/cfg/collect.yaml; Δ ticks and forecast steps 
 
 
 POINTING_NAMES = ["u_px", "v_px", "half_w_px", "half_h_px"]  # static_cam target box
+# Same box in the wrist image (H5 ``point_box_wrist``); NaN when the target centre
+# is outside the wrist image / behind it — then ``pointing_wrist_valid`` = 0.
+POINTING_WRIST_NAMES = ["wrist_u_px", "wrist_v_px", "wrist_half_w_px", "wrist_half_h_px"]
 
 
-def make_features(*, include_aux: bool = True, include_pointing: bool = False) -> dict:
+def make_features(
+    *,
+    include_aux: bool = True,
+    include_pointing: bool = False,
+    include_pointing_wrist: bool = False,
+) -> dict:
     """LeRobot feature dict. Aux = conditioning + oracle_state (for train-time aug).
 
     Plain words: state here is only the 8 robot numbers. The 4 object numbers
@@ -147,7 +155,43 @@ def make_features(*, include_aux: bool = True, include_pointing: bool = False) -
             "shape": (len(POINTING_NAMES),),
             "names": POINTING_NAMES,
         }
+    if include_pointing_wrist:
+        # Wrist-image target box (NaN kept as NaN when invalid) + 0/1 validity.
+        features["observation.pointing_wrist"] = {
+            "dtype": "float32",
+            "shape": (len(POINTING_WRIST_NAMES),),
+            "names": POINTING_WRIST_NAMES,
+        }
+        features["observation.pointing_wrist_valid"] = {
+            "dtype": "float32",
+            "shape": (1,),
+            "names": ["pointing_wrist_valid"],
+        }
     return features
+
+
+def h5_pointing_flags(f) -> tuple[bool, bool]:
+    """(has static ``point_box``, has wrist ``point_box_wrist`` + ``point_wrist_valid``)."""
+    return "point_box" in f, ("point_box_wrist" in f and "point_wrist_valid" in f)
+
+
+def pointing_frame_fields(f, j: int, *, include_pointing: bool, include_pointing_wrist: bool) -> dict:
+    """Pointing columns of LeRobot frame ``j`` = H5 obs row ``j`` (§4.1 alignment).
+
+    Static box as logged (no invalid case: the target is always in the static view).
+    Wrist box keeps NaN when invalid; validity is a separate 0/1 column.
+    """
+    import numpy as np
+
+    out: dict = {}
+    if include_pointing:
+        out["observation.pointing"] = np.asarray(f["point_box"][j], dtype=np.float32)
+    if include_pointing_wrist:
+        out["observation.pointing_wrist"] = np.asarray(f["point_box_wrist"][j], dtype=np.float32)
+        out["observation.pointing_wrist_valid"] = np.asarray(
+            [1.0 if bool(f["point_wrist_valid"][j]) else 0.0], dtype=np.float32
+        )
+    return out
 
 
 _INSTR_CACHE: dict | None = None

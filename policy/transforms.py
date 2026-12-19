@@ -211,7 +211,11 @@ AUX_KEYS = (
     "observation.frames_to_latch",
     "observation.frames_to_hold",
 )
-NOT_MODEL_INPUTS = AUX_KEYS + ("observation.pointing",)
+NOT_MODEL_INPUTS = AUX_KEYS + (
+    "observation.pointing",
+    "observation.pointing_wrist",
+    "observation.pointing_wrist_valid",
+)
 
 
 class PolicyDataset(Dataset):

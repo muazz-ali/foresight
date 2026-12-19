@@ -195,6 +195,26 @@ def write_episode_h5(
             fp.create_dataset(k, data=np.asarray(v))
 
 
+def _calibration_meta(static_cam: Any, wrist_mount: Any) -> dict[str, Any]:
+    """Episode meta ``calibration``: static intrinsics + extrinsics, wrist mount."""
+    out: dict[str, Any] = {}
+    if static_cam is not None:
+        out["static_cam"] = {
+            "fx": float(static_cam.fx),
+            "fy": float(static_cam.fy),
+            "cx": float(static_cam.cx),
+            "cy": float(static_cam.cy),
+            "width": int(static_cam.width),
+            "height": int(static_cam.height),
+            "position_w": np.asarray(static_cam.position, dtype=np.float64).tolist(),
+            "R_wc": np.asarray(static_cam.R_wc, dtype=np.float64).tolist(),
+            "rotation_convention": "R_wc = world<-camera, OpenGL camera axes (-Z forward, +Y up)",
+        }
+    if wrist_mount is not None:
+        out["wrist_cam"] = wrist_mount.to_meta()
+    return out
+
+
 def run_episode(
     scene: Phase0Scene,
     sm: PickPlaceStateMachine,
@@ -328,6 +348,18 @@ def run_episode(
         "p_now": [],
         # VLA pointing label: [u, v, half_w, half_h] px of the target in static_cam.
         "point_box": [],
+        # Wrist camera pose of this row's capture, rebuilt from the post-step TCP
+        # pose + mount (Isaac's cached wrist pose is stale). Quat = wxyz world←cam,
+        # OpenGL axes (−Z forward, +Y up); see interfaces/wrist_cam.py.
+        "wrist_cam_pos_w": [],
+        "wrist_cam_quat_wxyz": [],
+        # Sim time of the render that produced this row's images (all cams share it).
+        "wrist_capture_t": [],
+        # Target box in the wrist image (same box rule as point_box); NaN + False
+        # when the centre is outside the image or behind the camera.
+        "point_box_wrist": [],
+        "point_wrist_valid": [],
+        "point_wrist_depth_m": [],
     }
     # Pointing label camera: same pinhole model G2a uses (static_camera in cfg).
     static_cam_model = None
@@ -337,12 +369,26 @@ def run_episode(
         from perception.camera import PinholeCamera
 
         static_cam_model = PinholeCamera.from_cfg(scene.cfg)
+    wrist_mount = None
+    if isinstance(getattr(scene, "cfg", None), dict) and "wrist_camera" in scene.cfg:
+        from interfaces.wrist_cam import (
+            WristMount,
+            visible_fraction,
+            wrist_cam_pose_world,
+            wrist_point_label,
+        )
+
+        wrist_mount = WristMount.from_cfg(scene.cfg)
+    meta["calibration"] = _calibration_meta(static_cam_model, wrist_mount)
     if save_images:
         log["static_cam_rgb"] = []
         log["wrist_cam_rgb"] = []
         log["wrist_cam_depth"] = []
         log["static_cam_depth"] = []
         log["wrist_cam_z"] = []
+        # Share of the wrist target box not hidden by nearer geometry (fingers,
+        # other objects), from the rendered wrist depth. NaN = no box / no depth.
+        log["point_wrist_visible_frac"] = []
 
     # Phase 3 timing: last-cm reflex (opt-in). Default off until catch rate is
     # proven with it on; set state_machine_params.use_reflex: true to enable.
@@ -653,6 +699,21 @@ def run_episode(
         log["container_pos"].append(
             ctr[0].copy() if ctr is not None else np.full(3, np.nan)
         )
+        # Wrist pose + label from the same post-step ee pose / object pose as this row.
+        if wrist_mount is not None:
+            w_pos, w_quat = wrist_cam_pose_world(ee_pos2, ee_quat2, wrist_mount)
+            w_box, w_ok, w_depth = wrist_point_label(
+                state2.position, point_size, ee_pos2, ee_quat2, wrist_mount
+            )
+        else:
+            w_pos, w_quat = np.full(3, np.nan), np.full(4, np.nan)
+            w_box, w_ok, w_depth = np.full(4, np.nan), False, float("nan")
+        log["wrist_cam_pos_w"].append(w_pos)
+        log["wrist_cam_quat_wxyz"].append(w_quat)
+        log["wrist_capture_t"].append(t0_log)
+        log["point_box_wrist"].append(w_box)
+        log["point_wrist_valid"].append(bool(w_ok))
+        log["point_wrist_depth_m"].append(w_depth)
 
         if save_images:
             imgs = scene.get_images()
@@ -667,8 +728,12 @@ def run_episode(
             if sd is not None and "static_cam_depth" in log:
                 log["static_cam_depth"].append(sd.astype(np.float16))
             if "wrist_cam_z" in log:
-                log["wrist_cam_z"].append(
-                    float(wrist_cam_z) if wrist_cam_z is not None else float("nan")
+                # Reconstructed post-step pose (was Isaac's stale pre-step cache).
+                log["wrist_cam_z"].append(float(w_pos[2]))
+            if "point_wrist_visible_frac" in log:
+                r = 0.5 * float(np.nanmax(point_size)) if np.isfinite(point_size).any() else 0.0
+                log["point_wrist_visible_frac"].append(
+                    visible_fraction(wd, w_box, w_depth, r) if w_ok else float("nan")
                 )
 
         if planned.stage >= done_stage and t > 20:

@@ -3,6 +3,7 @@
 Design contract: [`DESIGN_V3.md`](DESIGN_V3.md). As of 2026-12-03.
 Each tier must finish before the next, because it changes what gets recorded or trained.
 Start with items 1–3 as one code change; item 4 in parallel.
+2026-12-19: tracking items T1–T8 (below P0) come before any large collection.
 
 ## P0: before the dataset collection
 
@@ -24,6 +25,38 @@ Start with items 1–3 as one code change; item 4 in parallel.
   **Left:** the Isaac run.
 - [ ] 7. Commit the gate table before any claim eval. **Drafted:** [`GATES.md`](GATES.md);
   **left:** a human confirms every PROPOSED row.
+
+## P0/P1-T: static → wrist tracking (added 2026-12-19, DESIGN_V3 §4.2)
+
+Code S1–S5 is **done offline, Isaac-unverified** (pytest only, no Isaac run yet):
+
+| Stage | What | Files | State |
+|---|---|---|---|
+| S1 | Wrist pose from post-step ee pose + mount; `tilt_deg` (default 0); new H5 fields `wrist_cam_pos_w`, `wrist_cam_quat_wxyz`, `wrist_capture_t`, `point_box_wrist`, `point_wrist_valid`, `point_wrist_depth_m`, `point_wrist_visible_frac` (with images), meta `calibration`; `--wrist-tilt-deg` on collect / Mode 2 / eval | `interfaces/wrist_cam.py`, `sim/collect.py`, `sim/scene.py`, `tools/diag/wrist_pose_replay.py` | done-offline / Isaac-unverified |
+| S2 | Dual-camera weighted CV fusion, χ² gate, same-instant merge | `perception/fusion.py` | done-offline / Isaac-unverified |
+| S3 | Wrist measurement, finger mask, identity, handoff state machine | `perception/wrist_measure.py` | done-offline / Isaac-unverified |
+| S4 | Per-frame runtime + eval flags + servo + ablation launcher / summary | `control/track_runtime.py`, `scripts/eval_policy.py`, `eval/launch_tracking_ablation.sh`, `eval/summarize_tracking.py` | done-offline / Isaac-unverified |
+| S5 | Learned tracker at runtime (confidence, per-camera template, scale-normalised crop); m1 no-GT flags | `perception/fast_head.py`, `perception/fast_head_model.py`, `tools/diag/m1_fast_head.py` | done-offline / Isaac-unverified (torch path never executed) |
+
+Do these in order; each is a step of
+[`SERVER_CHECKLIST_TRACKING.md`](SERVER_CHECKLIST_TRACKING.md).
+
+- [ ] T1. **Verify the wrist pose fix in Isaac**: new recordings have a moving
+  `wrist_cam_z`, and `point_box_wrist` drawn on the wrist RGB sits on the object.
+- [ ] T2. **Tilt smoke in Isaac at 15° and 25°** (vs 0°): box on the object, expert
+  success unchanged, fingers do not cover the object at close.
+- [ ] T3. **Small collect with the new wrist fields** (`--save-images`, chosen tilt).
+- [ ] T4. **Measure the noise parameters** (all defaults are placeholders): `uv_bias_px`,
+  `pix_sigma`, `centroid_dz_m`, `calib_sigma`, `z_sigma` (wrist and static), identity
+  thresholds `id_thresh` / `id_track_thresh`, `min_visible` / `init_min_visible`, finger
+  mask extents (`FINGER_BOX_TCP_M`), `margin_px` / `handoff_gap_m`, `lost_after`; learned
+  `min_score`. Write them into one `--track-noise` file.
+- [ ] T5. **M1 without GT aids**, static and wrist (`m1_fast_head.py --seed-from pointing_box
+  --plane-z box --repoint-every 0 --report-confidence`; wrist `--camera wrist`).
+- [ ] T6. **Tracking ablation**: scout n = 20, then n ≥ 80 for the arms that survive
+  (`eval/launch_tracking_ablation.sh`). First the default-path regression gate (GATES §2b).
+- [ ] T7. **Wrist servo comparison**: `dual_cv` vs `dual_cv_servo` on the same seeds.
+- [ ] T8. **Only then the expensive collection** (TASKS 8 at full size, TASKS 14).
 
 ## P1: finish the M1 gate on seen objects
 

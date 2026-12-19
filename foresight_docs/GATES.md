@@ -56,6 +56,23 @@ From DESIGN_V3 §6 (error model, §2):
 | full per-frame path, VLA on the same GPU | < 33 ms p95 |
 | scope | seen objects only (unseen = TASKS 21) |
 
+## 2b. Wrist tracking, handoff, identity, default-path regression (TASKS T1–T7, DESIGN_V3 §4.2)
+
+All rows **PROPOSED** (nothing measured in Isaac yet). Commands:
+[`SERVER_CHECKLIST_TRACKING.md`](SERVER_CHECKLIST_TRACKING.md).
+
+| # | Gate | Test | Bar | Where to read it |
+|---|---|---|---|---|
+| W0 | **Default path unchanged** (run first) | `hsv_kalman` arm (`--track-mode kalman`, no new flags, **no `--filter-warmup-frames`**) vs a run of the pre-change code `185a22b`, same checkpoint / pointing head / cfg / seeds / speeds | **PROPOSED:** `conditioning`, `action_pos`, `gripper` arrays bit-identical (`np.array_equal`) in every `eval_model_v*_s*_cond.h5`. If two runs of `185a22b` itself differ (GPU physics), the bar becomes "no larger than the `185a22b` repeat difference" and that is written here | per-episode `_cond.h5` |
+| W1 | **Wrist tracker accuracy** (M1-style) | `m1_fast_head.py --camera wrist --wrist-max-gap 0.20` on held-out episodes, frames with gap ≤ 0.20 m and a valid `point_box_wrist`, no GT aids | **PROPOSED:** same bars as M1 (DESIGN_V3 §6): position RMSE ≤ 6.1 mm (σ_v 2 cm/s) / ≤ 9.1 mm (3 cm/s), p95 ≤ 10 mm, velocity RMSE ≤ 2–3 cm/s, each speed on its own | m1 `report.json` |
+| W2 | **Handoff timing** | per episode: first frame with `trk_handoff_state` = TRACK (2) vs the first frame of the last static hand-gated run before close (`trk_last_gated`) | **PROPOSED:** TRACK starts ≥ 10 frames before the static camera goes blind, in ≥ 95 % of episodes (no scorer script yet; read the `trk_*` columns of `_cond.h5`) | `_cond.h5` |
+| W3 | **No blind gap** | `track.summary.max_blind_s` per episode | **PROPOSED:** ≤ 1 frame (1/30 s ≈ 0.033 s) in ≥ 95 % of episodes, i.e. `max_blind_p95_s` ≤ 0.034 | `summary.json` |
+| W4 | **Identity** | `wrong_object_rate` (p̂ at close nearer a distractor than the target; Mode 2 cfg) | **PROPOSED:** each wrist arm ≤ the `hsv_kalman` arm on the same seeds (wrist must not add wrong locks); ≤ 5 % before any claim run. Expect W4 to fail while pointing has 18.56 % wrong-object init (`runs/pointing/seen_v1/report.json`) | `summary.json` |
+| W5 | **Final error** | `est_err_at_close` per arm, same seeds | **PROPOSED:** report median / p95 per arm; a fusion arm replaces the default only if its p95 is lower than `hsv_kalman` and W0–W4 pass | `summary.json`, `summary_by_speed.json` |
+
+Sample size: n = 20 per speed is a scout (no decision except "stop"); decisions need
+n ≥ 80 per cell (AGENTS.md).
+
 ## 3. Claim gate (TASKS 14–16)
 
 **Cells** (as `eval/run_b1_grid.py`): speed v ∈ {0, 10, 20, 30} cm/s × delay Δ ∈ {0, 100,

@@ -258,7 +258,10 @@ class PickPlaceStateMachine:
         self._wrist_K = wrist_intrinsics(cfg)
         self._tcp_offset_m = np.asarray(tcp, dtype=np.float64).reshape(3)
         self._wrist_pos_m = np.asarray(wc["pos"], dtype=np.float64)
-        self._wrist_quat = np.asarray(wc["quat_wxyz"], dtype=np.float64)
+        # Mount quat incl. wrist_camera.tilt_deg (= yaml quat when tilt is 0).
+        from interfaces.wrist_cam import WristMount, mount_quat_wxyz
+
+        self._wrist_quat = mount_quat_wxyz(WristMount.from_cfg(cfg))
         self.p_hat_z: float | None = None  # pack height (depth or centre)
         # Held object farther than this from the hand = it slipped out (physics grasp).
         self.robot_distance_to_object_m = self._f("robot_distance_to_object_m")

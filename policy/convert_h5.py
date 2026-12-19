@@ -32,7 +32,9 @@ from policy.features import (
     ORACLE_DIM,
     PROPRIO_DIM,
     default_language,
+    h5_pointing_flags,
     make_features,
+    pointing_frame_fields,
 )
 from policy.relabel import episode_latch
 
@@ -218,9 +220,13 @@ def convert_episodes(
     import h5py as _h5
 
     with _h5.File(pairs[0][0], "r") as f0:
-        include_pointing = "point_box" in f0
+        include_pointing, include_pointing_wrist = h5_pointing_flags(f0)
     # include_aux=True keeps the side data (4 object numbers + oracle pose).
-    features = make_features(include_aux=True, include_pointing=include_pointing)
+    features = make_features(
+        include_aux=True,
+        include_pointing=include_pointing,
+        include_pointing_wrist=include_pointing_wrist,
+    )
     ds = LeRobotDataset.create(
         repo_id=repo_id,
         fps=int(fps),
@@ -246,6 +252,11 @@ def convert_episodes(
                 raise ValueError(f"{h5_path.name}: point_box present in some episodes but not others")
             if include_pointing:
                 assert f["point_box"].shape == (T, 4)
+            if h5_pointing_flags(f)[1] != include_pointing_wrist:
+                raise ValueError(f"{h5_path.name}: point_box_wrist present in some episodes but not others")
+            if include_pointing_wrist:
+                assert f["point_box_wrist"].shape == (T, 4)
+                assert f["point_wrist_valid"].shape == (T,)
             if "timestamp" in f and T > 1:
                 # Training uses dt = 1/fps for Δ ticks and forecasts; a wrong fps silently skews both.
                 step = float(np.median(np.diff(f["timestamp"][:])))
@@ -278,10 +289,12 @@ def convert_episodes(
                     "observation.frames_to_hold": np.asarray(
                         [HOLD_NEVER if ev["H"] is None else ev["H"] - t], dtype=np.float32
                     ),
-                    **(
-                        {"observation.pointing": np.asarray(f["point_box"][t], dtype=np.float32)}
-                        if include_pointing
-                        else {}
+                    # Obs row t (static + wrist pointing labels), never the label row t+1.
+                    **pointing_frame_fields(
+                        f,
+                        t,
+                        include_pointing=include_pointing,
+                        include_pointing_wrist=include_pointing_wrist,
                     ),
                     "observation.images.static_cam": _as_uint8_rgb(f["static_cam_rgb"][t]),
                     "observation.images.wrist_cam": _as_uint8_rgb(f["wrist_cam_rgb"][t]),

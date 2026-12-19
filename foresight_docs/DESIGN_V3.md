@@ -131,6 +131,58 @@ One rule set shared by `policy/convert_h5.py`, `policy/transforms.py` and
    (SmolVLA in LeRobot 0.3.3 reads `actions_id_pad`, the dataset writes `action_is_pad`).
 9. **Splits.** Validation episodes come from houses never seen in training.
 
+### 4.2 Static → wrist handoff and dual-camera fusion (2026-12-19)
+
+Status: **code done offline (S1–S5), Isaac-unverified.** Every number marked PROPOSED
+below is a placeholder until measured (TASKS T4). Server checklist:
+[`SERVER_CHECKLIST_TRACKING.md`](SERVER_CHECKLIST_TRACKING.md).
+
+**Problem.** The hand covers the object in the static camera for the last
+**median 20 frames = 0.667 s (p95 0.715 s)** before close; 72/72 evaluated episodes
+were past the Kalman 0.5 s validity at close. While blind the tracker coasts, so the
+error at close grows as `coast drift ≈ δv · T` (velocity error × blind time).
+Example, arithmetic only: Kalman velocity p95 2.43 cm/s × 0.667 s ≈ 16 mm, the same size
+as its measured final-frame p95 (17.87 mm). Also, the wrist pose logged until now was
+wrong (`wrist_cam_z` constant in 688/688 recordings, median 349 mm off at close).
+
+**Decision.**
+
+| Part | Choice | Code |
+|---|---|---|
+| Wrist pose | Rebuild from the **post-step** TCP pose + fixed mount; never read Isaac's cached camera pose (`CameraCfg.update_latest_camera_pose` default False + pre-step read) | `interfaces/wrist_cam.py` |
+| Cameras | **Static far, wrist near.** Wrist acquires when the object is ≤ 0.20 m from the TCP, or the static camera is hand-gated / has no point. States FAR → ACQUIRE → TRACK → LOST | `perception/wrist_measure.py` `WristHandoff` |
+| Merge | Points of the **same instant** (< 1 ms apart) are merged once in information form, never fed as two points | `perception/fusion.py` `merge_same_instant` |
+| Fit | **Weighted CV least squares over 10–15 points** (`min_frames` 10, `max_frames` 15), full 2×2 covariances, real timestamps, no acceleration fit | `DualCamFuser` |
+| Gate | Mahalanobis χ²₂(99 %) = **9.21**, per camera first, then the merged point | `DualCamFuser` |
+| Kalman | Only as fallback / comparison arm (`--velocity-source kalman`), and today's default path (`--track-mode kalman`) | `control/track_runtime.py` |
+| Wrist servo | Near the object (`--servo-gap-m` 0.08 m), anchor XY = TCP + wrist relative offset (object − pinch from the hand chain). It **replaces** p̂ XY for re-anchor and latch (never added), clipped to **15 mm** (`--servo-max-m`) around p̂; v̂ feed-forward stays the fused v̂ | `TrackRuntime`, `rel_offset` |
+| Tracker | **Learned tracker primary, HSV fallback** per frame; re-point after 15 consecutive misses away from the hand | `perception/fast_head.py`, `--static-tracker learned` |
+| Templates | **One template per camera** instance; static and wrist never share. Only a hue histogram goes from static to wrist (identity check) | `LearnedTracker`, `seed_identity` |
+| Covariance | Per point: pixel (J σ² Jᵀ / conf²) + calibration + robot pose + timing + plane height. **Low confidence inflates the pixel term** | `measurement_cov`, `wrist_meas_cov` |
+
+Why CV fit, not Kalman: on the same HSV points (72 episodes, 5 unseen houses) the
+10–15 frame CV fit beat `CVKalman` at the last frame before close (median 3.29 vs
+5.08 mm, velocity p95 1.31 vs 2.43 cm/s). Why the servo: a static↔wrist calibration
+offset goes straight into world error (offline: 3 mm offset → 3 mm world error); the
+relative offset measured by the wrist does not depend on where the world thinks the arm is.
+
+**Error budget.** Same law as §2, `e = ε_p + δv / K`, but near close **ε_p is now the
+wrist error** (wrist sees the object at ~0.3–0.8 mm/px) instead of a coasting static
+estimate, and the coast term `δv · T` disappears when the wrist keeps supplying points.
+Offline Monte Carlo of the fuser (synthetic, not a gate): see the table in §5.
+
+**Wrist tilt option.** `wrist_camera.tilt_deg` pitches the wrist view toward the pinch
+point. **Default 0 (bit-identical to the old mount).** At tilt 0 the object centre sits
+near pixel (240, 326) just before close, 34 px from the bottom edge, with only 15 mm
+geometric margin. 15–25° is the candidate band, **to be tested in Isaac** (finger
+occlusion is not in the geometry numbers).
+
+**What this does NOT solve.** Wrong-object initialisation. Gating cannot fix it: once the
+window locks onto the wrong object, the right one is the "outlier". Measured pointing
+(`runs/pointing/seen_v1/report.json`): multi-object pointing 70.95 %, centre inside the
+target box 38.66 %, correct tracker init after snap 61.27 %, **wrong-object init 18.56 %**,
+egg HSV init hit 1.67 % with the GT box. That is the pointing head's / re-point's job.
+
 ## 5. Measured so far
 
 | item | result | source |
@@ -140,6 +192,17 @@ One rule set shared by `policy/convert_h5.py`, `policy/transforms.py` and
 | M1 unseen object (egg→kiwi) | learned FAIL ~104 mm; HSV ~2.2 mm | parked (TASKS 21) |
 | M1 image stress | ~1.75 mm, under 6.1 mm | agent report |
 | expert lock v1 | 1273/1280 (99.45%) | tag `expert-lock-v1` |
+| **§4.2 tracking, 2026-12-19** (server agent on recordings at `185a22b` unless noted) | | |
+| wrist pose bug | `wrist_cam_z` constant in 688/688 recordings, median 349 mm off at close; cause `update_latest_camera_pose` False + pre-step read; fixed by post-step ee pose + mount | server agent, 688 recordings |
+| object in wrist view just before close (tilt 0) | centre near pixel (240, 326), 34 px from the bottom edge | server agent, geometry |
+| geometric margin around the centre (not rendered) | 0° 15 mm · 15° 54 mm · 25° 78 mm · 32° 91 mm; at 25° all 688 initial target centres inside the wrist image | server agent, geometry |
+| TCP pinch pixel row v (new math) | ≈ 331 (0°) · 254 (15°) · 210 (25°) · 180 (32.2°) | parent check of `interfaces/wrist_cam.py` |
+| hand blinds the static camera | median 20 frames = 0.667 s before close, p95 0.715 s; 72/72 episodes past the Kalman 0.5 s validity at close | server agent, 72 episodes |
+| final frame before close, CVKalman (HSV points) | median 5.08 mm, p95 17.87 mm, vel p95 2.43 cm/s, 51/72 ≤ 10 mm | server agent, 72 eps / 5 unseen houses |
+| final frame before close, 10–15 frame CV fit (same points) | median 3.29 mm, p95 13.50 mm, vel p95 1.31 cm/s, 63/72 ≤ 10 mm; moving objects median 6.34 (Kalman) vs 2.82 mm (CV) | same |
+| egg | 15 egg episodes: HSV did not initialise | same |
+| pointing | multi-object 70.95 %; centre in target box 38.66 %; correct tracker init after snap 61.27 %; wrong-object init 18.56 %; egg HSV init hit 1.67 % with GT box | `runs/pointing/seen_v1/report.json` |
+| fuser Monte Carlo (synthetic, 300 runs, 0.2 m/s, static σ 4 mm, wrist σ 0.5 mm, static blind last 20 frames) | with wrist: final error median 0.28 mm, p95 0.62 mm, valid; without wrist: median 7.7 mm, p95 16.1 mm, coast 0.667 s, invalid; 3 mm static↔wrist calibration offset → 3 mm world error | parent, offline (not a gate) |
 
 ## 6. Gates
 
@@ -147,6 +210,8 @@ One rule set shared by `policy/convert_h5.py`, `policy/transforms.py` and
   p95 ≤ 10 mm, velocity RMSE ≤ 2–3 cm/s, at 0/10/20/30 cm/s with distractors, 3 seeds,
   same frames as HSV; full per-frame path < 33 ms p95 with the VLA running.
 - **Claim:** gate table committed before any claim eval; n ≥ 80 per cell; 95% CIs.
+- **Wrist / handoff / identity / default-path regression (§4.2):** all PROPOSED, see
+  [`GATES.md`](GATES.md) §2b.
 
 ## 7. Scope and non-goals
 

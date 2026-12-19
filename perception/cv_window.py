@@ -79,18 +79,23 @@ class CVWindow:
         xy = xy - 0.5 * np.outer(tau ** 2, self.accel_prior)
         if n < 2:
             p, v = xy[-1], np.zeros(2)
-            sv2 = 1.0  # unknown speed
+            sp2, spv, sv2 = self.meas_std ** 2, 0.0, 1.0  # one point: speed unknown
         else:
+            # Columns [1, τ] with τ = t − t_now, so beta = (p, v) AT t_now and
+            # (AᵀA)⁻¹σ² is already the covariance at t_now (extrapolation included):
+            # Var p = σ²(1/n + τ̄²/Sττ), Var v = σ²/Sττ, Cov(p, v) = −σ² τ̄/Sττ.
+            # (Before 2026-12-19 Var p was reported as σ², ignoring both.)
             A = np.column_stack([np.ones_like(tau), tau])
             beta, *_ = np.linalg.lstsq(A, xy, rcond=None)
             p, v = beta[0], beta[1]
-            cov = np.linalg.inv(A.T @ A) * self.meas_std ** 2
-            sv2 = float(cov[1, 1])
-        sp2 = self.meas_std ** 2
+            c = np.linalg.inv(A.T @ A) * self.meas_std ** 2
+            sp2, spv, sv2 = float(c[0, 0]), float(c[0, 1]), float(c[1, 1])
+        cov = np.diag([sp2, sp2, 1e-8, sv2, sv2, 1e-8])
+        cov[0, 3] = cov[3, 0] = cov[1, 4] = cov[4, 1] = spv
         return ObjectState(
             position=np.array([p[0], p[1], self.plane_z]),
             velocity=np.array([v[0], v[1], 0.0]),
-            covariance=np.array([sp2, sp2, 1e-8, sv2, sv2, 1e-8]),
+            covariance=cov,
             timestamp=float(t_now),
             valid=n >= self.min_frames,
         )

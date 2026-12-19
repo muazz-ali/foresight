@@ -22,6 +22,14 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from interfaces.wrist_cam import (  # noqa: F401  (re-exported)
+    DEFAULT_TCP_OFFSET_M,
+    DEFAULT_WRIST_POS_M,
+    DEFAULT_WRIST_QUAT_WXYZ,
+    cam_pose_from_ee,
+    quat_wxyz_to_rotmat,
+)
+
 # Defaults (metres). Override from yaml via from_cfg.
 DEFAULT_INSERT_M = 0.010  # g: 10 mm into the object from the top
 DEFAULT_CLEAR_M = 0.005  # c: 5 mm above table
@@ -33,9 +41,8 @@ DEFAULT_DEPTH_PERCENTILE = 90.0  # high → near-side depth via 100−p (outlier
 DEFAULT_MAX_SAMPLES = 60
 # Franka defaults: TCP from panda_hand; wrist cam on the hand (phase0_cfg.yaml).
 # Pad midpoint (pinch) in panda_hand — matches robot.tcp_offset_mm after Fix1.
-DEFAULT_TCP_OFFSET_M = np.array([0.0, 0.0, 0.1034], dtype=np.float64)
-DEFAULT_WRIST_POS_M = np.array([0.065, 0.0, 0.0], dtype=np.float64)
-DEFAULT_WRIST_QUAT_WXYZ = np.array([0.0, 0.7071068, 0.7071068, 0.0], dtype=np.float64)
+# DEFAULT_TCP_OFFSET_M / DEFAULT_WRIST_POS_M / DEFAULT_WRIST_QUAT_WXYZ are imported
+# from interfaces/wrist_cam.py (single source) and re-exported for old imports.
 # Skip depths closer than this (fingers). Reject the frame if the near cluster
 # is too mixed (table+object) — A4: latch σ ≤ 2 mm needs this gate.
 DEFAULT_FINGER_MAX_M = 0.05
@@ -62,19 +69,6 @@ def z_top_from_gt_center(
     return float(z_center) + float(half_height_m)
 
 
-def quat_wxyz_to_rotmat(q: np.ndarray) -> np.ndarray:
-    """Unit quaternion (w,x,y,z) → 3×3 rotation matrix."""
-    w, x, y, z = np.asarray(q, dtype=np.float64).reshape(4)
-    return np.array(
-        [
-            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-        ],
-        dtype=np.float64,
-    )
-
-
 def wrist_cam_pose_from_ee(
     ee_pos: np.ndarray,
     ee_quat_wxyz: np.ndarray,
@@ -98,12 +92,13 @@ def wrist_cam_pose_from_ee(
         DEFAULT_WRIST_QUAT_WXYZ if wrist_quat_wxyz is None else wrist_quat_wxyz,
         dtype=np.float64,
     ).reshape(4)
-    ee = np.asarray(ee_pos, dtype=np.float64).reshape(3)
-    R = quat_wxyz_to_rotmat(ee_quat_wxyz)
     # ee_quat ≈ hand quat when tcp quat is identity (our DiffIK default).
-    hand_pos = ee - R @ tcp
-    cam_pos = hand_pos + R @ wpos
-    look = -(R @ quat_wxyz_to_rotmat(wq))[:, 2]
+    # Math lives in interfaces/wrist_cam.py; pass ``mount_quat_wxyz(mount)`` as
+    # ``wrist_quat_wxyz`` when the camera is tilted (the default here is tilt 0).
+    cam_pos, R_wc = cam_pose_from_ee(
+        ee_pos, ee_quat_wxyz, tcp_offset_m=tcp, cam_pos_m=wpos, cam_quat_wxyz=wq
+    )
+    look = -R_wc[:, 2]
     n = float(np.linalg.norm(look))
     if n > 1e-9:
         look = look / n

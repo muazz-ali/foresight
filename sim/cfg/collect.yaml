@@ -39,6 +39,11 @@ wrist_camera:
   - depth                 # Isaac Lab distance_to_image_plane (m)
   pos: [0.065, 0.0, 0.0]
   quat_wxyz: [0.0, 0.7071068, 0.7071068, 0.0]
+  # Inward pitch (deg) of the optical axis toward the TCP pinch point, about the
+  # camera centre (interfaces/wrist_cam.py mount_quat_wxyz). 0 = legacy mount.
+  # Just before close the object sits at v≈326/360; 15–25° is the candidate band
+  # (smoke-test in Isaac: finger occlusion + real mount). CLI: --wrist-tilt-deg.
+  tilt_deg: 0.0
   clipping_range: [0.01, 2.0]
 
 # =============================================================================

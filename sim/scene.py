@@ -1030,7 +1030,13 @@ class Phase0Scene:
         # Wrist cam is parented to the hand prim, so it moves with the arm.
         wrist = _require(self.cfg, "wrist_camera")
         wrist_pos = tuple(float(x) for x in wrist["pos"])
-        wrist_quat_wxyz = tuple(float(x) for x in wrist["quat_wxyz"])
+        # Spawn rot = yaml quat ⊗ inward tilt, from the same helper the logs/labels
+        # use (interfaces/wrist_cam.py), so the rendered view matches the math.
+        # tilt_deg 0 → the yaml quat unchanged.
+        from interfaces.wrist_cam import WristMount, mount_quat_wxyz
+
+        self.wrist_mount = WristMount.from_cfg(self.cfg)
+        wrist_quat_wxyz = tuple(float(x) for x in mount_quat_wxyz(self.wrist_mount))
         wrist_clip = wrist["clipping_range"]
         self.cameras["wrist_cam"] = Camera(
             CameraCfg(
@@ -1053,7 +1059,11 @@ class Phase0Scene:
                 ),
             )
         )
-        logger.info("Wrist camera on the hand (%s).", ",".join(wrist["data_types"]))
+        logger.info(
+            "Wrist camera on the hand (%s), tilt %.1f deg.",
+            ",".join(wrist["data_types"]),
+            float(self.wrist_mount.tilt_deg),
+        )
 
     def _make_rigid(
         self,
@@ -1963,13 +1973,24 @@ class Phase0Scene:
         return cam.data.output["depth"][0, ..., 0].detach().cpu().numpy().astype(np.float32)
 
     def get_wrist_depth_m(self) -> float:
-        """Nearest thing between the fingertips in the wrist view (m). NaN = no reading."""
-        return gripper_depth_m(self.get_wrist_depth())
+        """Nearest thing between the fingertips in the wrist view (m). NaN = no reading.
+
+        The finger window follows the pinch point when the mount is tilted
+        (``interfaces.wrist_cam.finger_depth_window``; unchanged at tilt 0)."""
+        from interfaces.wrist_cam import finger_depth_window
+
+        mount = getattr(self, "wrist_mount", None)
+        if mount is None:
+            return gripper_depth_m(self.get_wrist_depth())
+        rows, cols = finger_depth_window(mount)
+        return gripper_depth_m(self.get_wrist_depth(), rows=rows, cols=cols)
 
     def get_wrist_cam_pose(self) -> tuple[np.ndarray, np.ndarray] | None:
-        """Wrist camera world pose: (position xyz, quat wxyz), or None if off.
+        """Isaac's cached wrist camera pose: (position xyz, quat wxyz world conv.), or None.
 
-        Use this for depth→height (cam sits on the hand, not at the TCP).
+        STALE: ``CameraCfg.update_latest_camera_pose`` is False, so this does not
+        follow the hand (688/688 logs had a constant Z). For logs / labels / depth
+        lifts use ``interfaces.wrist_cam.wrist_cam_pose_world(ee_pos, ee_quat, mount)``.
         """
         cam = self.cameras.get("wrist_cam")
         if cam is None:

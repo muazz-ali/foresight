@@ -68,9 +68,10 @@ def _init():
     _Z_BIAS_M = float(ch.get("depth_z_bias_m", 0.0))
     _TCP = np.asarray(robot["tcp_offset"], dtype=np.float64).reshape(3)
     _WRIST_POS = np.asarray(wrist.get("pos", [0.065, 0.0, 0.0]), dtype=np.float64).reshape(3)
-    _WRIST_QUAT = np.asarray(
-        wrist.get("quat_wxyz", [0.0, 0.7071068, 0.7071068, 0.0]), dtype=np.float64
-    ).reshape(4)
+    # Mount quat incl. wrist_camera.tilt_deg (= yaml quat at tilt 0).
+    from interfaces.wrist_cam import WristMount, mount_quat_wxyz
+
+    _WRIST_QUAT = mount_quat_wxyz(WristMount.from_cfg(_CFG))
     _K = wrist_intrinsics(_CFG)
 
 

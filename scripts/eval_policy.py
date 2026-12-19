@@ -150,6 +150,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="run exactly these episode seeds (overrides --trials-per-speed and the "
                    "seed + speed*1000 + i scheme); the asset world still comes from --seed")
     p.add_argument("--speeds", type=float, nargs="+", default=list(G1_SPEEDS))
+    p.add_argument("--wrist-tilt-deg", type=float, default=None,
+                   help="override wrist_camera.tilt_deg (inward pitch toward the pinch point); default = yaml")
     p.add_argument("-c", "--sim_cfg_file", default=str(DEFAULT_CFG))
     p.add_argument("-o", "--output_dir", default=str(FORESIGHT_ROOT / "data" / "p1_throw" / "eval"))
     p.add_argument("--seed", type=int, default=9000)
@@ -270,7 +272,79 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="object state for P_s: sim truth, or the filter estimate (filter arm)")
     p.add_argument("--torch-deterministic", action="store_true",
                    help="torch.use_deterministic_algorithms + cuDNN deterministic (slower).")
+    # Tracking runtime (control/track_runtime.py; filter arm only). Defaults = today's
+    # HSV + CVKalman path, bit-for-bit (the runtime only reads and logs).
+    p.add_argument("--filter-warmup-frames", type=int, default=None,
+                   help="Filter frames before the first plan (object slides, robot waits). Default: "
+                   "2 (today) for --track-mode kalman, min_frames-1 = 9 for fusion (the CV fit is "
+                   "invalid below 10 points). Set the same value on every arm of an ablation.")
+    p.add_argument("--track-mode", choices=["kalman", "fusion"], default="kalman",
+                   help="kalman = StaticCamEstimator's CVKalman state (today); fusion = DualCamFuser "
+                   "(weighted CV fit over static [+ wrist] points)")
+    p.add_argument("--wrist-track", choices=["on", "off"], default="off",
+                   help="fusion only: WristHandoff adds wrist-camera points (same capture time)")
+    p.add_argument("--wrist-tracker", choices=["blob", "numpy", "learned"], default="blob",
+                   help="wrist tracker: blob = perception.track.BlobTracker (cv2), numpy = hue window, "
+                   "learned = perception.fast_head.LearnedTracker (needs --fast-head-ckpt; own wrist template)")
+    p.add_argument("--static-tracker", choices=["hsv", "learned"], default="hsv",
+                   help="fusion only: static point source. hsv = estimator HSV lift (today); learned = "
+                   "LearnedTracker seeded from the snapped pointing box, lifted on the estimator plane_z, "
+                   "HSV lift as the per-frame fallback (logged trk_static_src)")
+    p.add_argument("--fast-head-ckpt", default=None,
+                   help="m1_fast_head siam.pt for --static-tracker / --wrist-tracker learned")
+    p.add_argument("--repoint-after", type=int, default=15,
+                   help="learned static: re-call the pointing head after this many consecutive misses "
+                   "while the hand is not over the object")
+    p.add_argument("--velocity-source", choices=["cv", "kalman"], default="cv",
+                   help="fusion only: output the CV fit, or the fuser's CVKalman on the same merged points")
+    p.add_argument("--wrist-servo", choices=["on", "off"], default="off",
+                   help="fusion + wrist: near the object, re-anchor / latch XY = TCP + wrist rel offset "
+                   "(clipped to --servo-max-m around p̂); v̂ feed-forward unchanged")
+    p.add_argument("--servo-gap-m", type=float, default=0.08, help="servo when |p̂ − TCP| <= this (m)")
+    p.add_argument("--servo-max-m", type=float, default=0.015, help="max |servo anchor − p̂| (m)")
+    p.add_argument("--require-valid-to-close", choices=["on", "off"], default="off",
+                   help="hold the policy's first close while the track is invalid and the wrist is not "
+                   "tracking (max --close-gate-max-wait frames)")
+    p.add_argument("--track-noise", default=None,
+                   help="json/yaml with static/wrist/fuser/handoff noise overrides (TrackConfig.load_noise)")
     return p
+
+
+def resolve_warmup_frames(args) -> int | None:
+    """--filter-warmup-frames, else None (= FILTER_WARMUP_BEFORE) for kalman and
+    DualCamFuser min_frames − 1 for fusion, so the first plan sees a valid CV fit."""
+    n = getattr(args, "filter_warmup_frames", None)
+    if n is not None:
+        if int(n) < 0:
+            raise SystemExit("--filter-warmup-frames must be >= 0")
+        return int(n)
+    if getattr(args, "track_mode", "kalman") == "fusion":
+        from perception.fusion import DualCamFuser
+
+        return DualCamFuser().min_frames - 1
+    return None
+
+
+def track_config_from_args(args):
+    """TrackConfig from the CLI (validated; --track-noise applied)."""
+    from control.track_runtime import TrackConfig
+
+    cfg = TrackConfig(
+        mode=str(getattr(args, "track_mode", "kalman")),
+        wrist=getattr(args, "wrist_track", "off") == "on",
+        wrist_tracker=str(getattr(args, "wrist_tracker", "blob")),
+        velocity_source=str(getattr(args, "velocity_source", "cv")),
+        servo=getattr(args, "wrist_servo", "off") == "on",
+        servo_gap_m=float(getattr(args, "servo_gap_m", 0.08)),
+        servo_max_m=float(getattr(args, "servo_max_m", 0.015)),
+        require_valid_to_close=getattr(args, "require_valid_to_close", "off") == "on",
+        static_tracker=str(getattr(args, "static_tracker", "hsv")),
+        fast_head_ckpt=getattr(args, "fast_head_ckpt", None),
+        repoint_after=int(getattr(args, "repoint_after", 15)),
+    )
+    cfg.load_noise(getattr(args, "track_noise", None))
+    cfg.validate()
+    return cfg
 
 
 def seed_episode(seed: int) -> None:
@@ -411,7 +485,7 @@ def _blank_images(imgs: dict, blank: str) -> dict:
 
 
 def warm_filter(scene, est, *, point_fn=None, table_z: float = 0.0, blank: str = "none",
-                log: dict | None = None) -> int:
+                log: dict | None = None, runtime=None, n_before: int | None = None) -> int:
     """Show the filter a few frames before the policy plans.
 
     The filter's first guess has speed 0. Two frames go in before the planning
@@ -423,13 +497,19 @@ def warm_filter(scene, est, *, point_fn=None, table_z: float = 0.0, blank: str =
     baseline: the spawn pose seeds it (``--target-source spawn``).
     ``blank``: frames given to the pointing head and tracker are blanked too.
     Called once per episode, only when --cond-source filter (G2b).
+    ``runtime`` (control.track_runtime.TrackRuntime): seeded right after the estimator
+    from the same frame + box, then stepped on every warm-up frame (wrist frames
+    blanked like the static ones).
     """
     from eval.cond_source import FILTER_WARMUP_BEFORE
 
     log = {} if log is None else log
     seen_before = 0
+    # ``n_before`` (--filter-warmup-frames): frames before the planning frame; default
+    # FILTER_WARMUP_BEFORE (today). The CV fit (--track-mode fusion) needs min_frames − 1.
+    n_before = FILTER_WARMUP_BEFORE if n_before is None else int(n_before)
     # One extra loop turn: the last frame is the planning frame itself.
-    for i in range(FILTER_WARMUP_BEFORE + 1):
+    for i in range(n_before + 1):
         _hold_slide(scene)
         t_cap = float(scene.last_capture_t0)  # capture clock, not object truth
         imgs = _blank_images(scene.get_images(), blank)
@@ -461,10 +541,71 @@ def warm_filter(scene, est, *, point_fn=None, table_z: float = 0.0, blank: str =
                     "filter did not find the object on the first frame (seed=%s)",
                     getattr(scene, "_meta", {}).get("seed"),
                 )
-        est.step(rgb, t_cap, hand=scene.get_ee_pose())  # proprio TCP: hand-occlusion gate
-        if i < FILTER_WARMUP_BEFORE:
+            seed_rt = bool(ok)
+            if (not ok and runtime is not None and log.get("box_px") is not None
+                    and getattr(runtime.cfg, "static_tracker", "hsv") == "learned"):
+                # HSV could not lock (e.g. low-saturation egg) but the learned tracker only
+                # needs the box + plane_z: seed it anyway if the box gives a table height.
+                from perception.estimator import box_centre_z
+
+                try:
+                    est.plane_z = box_centre_z(est.camera, np.asarray(log["box_px"]), float(table_z))
+                    seed_rt = True
+                    log["runtime_seed_without_hsv"] = True
+                except ValueError:
+                    pass
+            if runtime is not None and seed_rt:
+                _seed_runtime(runtime, est, rgb, log.get("box_px"), log)
+        filt = est.step(rgb, t_cap, hand=scene.get_ee_pose())  # proprio TCP: hand-occlusion gate
+        if runtime is not None:
+            _step_runtime(runtime, scene, est, filt, imgs, t_cap, latched=False, point_fn=point_fn)
+        if i < n_before:
             seen_before += 1
     return seen_before
+
+
+def _seed_runtime(runtime, est, rgb: np.ndarray, box_px, log: dict) -> None:
+    """TrackRuntime seed from the static pointing box (spawn seed: the tracker's own box).
+
+    Radius = min(half_w, half_h) · range / fx on the static camera model; no sim truth.
+    """
+    from control.track_runtime import box_from_estimator, radius_from_box
+
+    box = np.asarray(box_px, dtype=np.float64) if box_px is not None else box_from_estimator(est)
+    radius = float("nan")
+    if box is not None:
+        try:
+            radius = radius_from_box(est.camera, box, float(est.plane_z))
+        except ValueError:
+            pass
+    runtime.seed(rgb, box, float(est.plane_z), radius)
+    log["track_seed"] = dict(runtime.seed_info, box_source="pointing" if box_px is not None else "tracker")
+
+
+def _step_runtime(runtime, scene, est, filt_state, imgs_robot: dict, t_cap: float, *, latched: bool,
+                  point_fn=None):
+    """One TrackRuntime frame: static + wrist RGB the robot sees (already blanked), proprio TCP
+    pose, finger gap; TCP velocity = finite difference over capture times (inside the runtime).
+
+    ``point_fn`` (pointing head, filter arm with --target-source pointing): the learned static
+    tracker's re-point hook calls it (same frame, + snap_to_blob like the seed) after
+    ``--repoint-after`` misses while the hand is not over the object. None = no re-point.
+    """
+    ee, ee_q = scene.get_ee_pose()
+    wrist = imgs_robot.get("wrist_cam")
+    static = imgs_robot.get("static_cam")
+    static_rgb = None if static is None else _rgb_frame(static)
+    repoint_fn = None
+    if point_fn is not None and static_rgb is not None and runtime.cfg.static_tracker == "learned":
+        def repoint_fn():
+            from policy.pointing import snap_to_blob
+
+            box = np.asarray(point_fn(imgs_robot), dtype=np.float64).reshape(4)
+            return snap_to_blob(static_rgb, box)
+    return runtime.step(
+        float(t_cap), static_rgb, None if wrist is None else _rgb_frame(wrist), est, ee, ee_q, None,
+        float(scene.get_finger_gap_m()), est_state=filt_state, latched=bool(latched), repoint_fn=repoint_fn,
+    )
 
 
 def instruction_for(meta: dict, instruction_target: str, *, seed: int | None) -> tuple[str, str]:
@@ -569,6 +710,42 @@ def tracker_on(episode: dict, meta: dict) -> dict:
             out[name], out[f"{name}_dist_m"] = None, None
             continue
         out[name], out[f"{name}_dist_m"] = _nearest(objs, k, est[k], xy_only=True)
+    return out
+
+
+def track_episode_meta(runtime, episode: dict, meta: dict) -> dict:
+    """Tracking summary for the episode meta / metrics.jsonl (``eval/summarize_tracking.py``).
+
+    ``summary`` = TrackRuntime.episode_summary() (filter arm). ``diag`` = sim-truth scoring
+    computed AFTER the episode (control.track_runtime.truth_diagnostics; logs only):
+    est_err_at_close_mm, est_err_last10_mm, hand_obj_dist_at_close_mm, wrong_object (tracked
+    p̂ nearer a pinned distractor than the target at the first closed command; distractors
+    from meta ``cubes`` / phase-0 ``distractor_pos``, None when the scene has none). Adds the
+    per-row ``est_err_mm`` (and ``anchor_err_mm`` with a runtime) to ``episode`` in place.
+    """
+    from control.track_runtime import HANDOFF_CODES, truth_diagnostics
+
+    out: dict = {}
+    if runtime is not None:
+        out["summary"] = runtime.episode_summary()
+        out["handoff_codes"] = dict(HANDOFF_CODES)
+        out["config"] = meta.get("track_config")
+    if "est_pos" not in episode or "obj_pos_capture" not in episode or "gripper" not in episode:
+        return out
+    target = str(meta.get("category"))
+    distract = {n: tr[0] for n, tr in scene_objects(meta, episode).items() if n != target}
+    anchor = None
+    if "trk_anchor_x" in episode:
+        anchor = np.c_[episode["trk_anchor_x"], episode["trk_anchor_y"]]
+    d = truth_diagnostics(
+        np.asarray(episode["est_pos"], dtype=np.float64)[:, :2],
+        np.asarray(episode["obj_pos_capture"], dtype=np.float64)[:, :2],
+        episode["gripper"], episode["ee_pos"], episode["object_pos"], distract or None, anchor_xy=anchor,
+    )
+    episode["est_err_mm"] = d.pop("est_err_mm")
+    if "anchor_err_mm" in d:
+        episode["anchor_err_mm"] = d.pop("anchor_err_mm")
+    out["diag"] = d
     return out
 
 
@@ -840,6 +1017,9 @@ def run_episode_policy(
     pointing_head=None,
     instruction_target: str = "target",
     replay: dict | None = None,
+    track_cfg=None,
+    filter_warmup_frames: int | None = None,
+    valid_close_max_wait: int = 8,
 ) -> tuple[dict, dict]:
     """Closed-loop policy rollout. Logs the same arrays as expert collect.
 
@@ -939,6 +1119,8 @@ def run_episode_policy(
     n_hold_steps = 0  # buffer on: steps with no due action (held the last one)
     # Close gate state: first close only (a later re-close is the policy's own).
     gate_done, gate_wait, gate_hold, gate_log = False, 0, None, []
+    # --require-valid-to-close: first close only, like the close gate.
+    vgate_done, vgate_wait, vgate_log = False, 0, []
     # P_s close rule state (Stage 1). First close only; after a rule close the
     # fingers stay shut until the policy asks to close itself.
     ps_rule = None
@@ -961,6 +1143,8 @@ def run_episode_policy(
 
     # Only the filter arm (G2b) needs a camera tracker + Kalman filter.
     est = None
+    runtime = None  # control.track_runtime.TrackRuntime (filter arm)
+    point_fn = None  # pointing head (filter arm, --target-source pointing); seed + learned re-point
     blank = str(sanity.get("blank_cam", "none") or "none")
     # Whole robot blind unless --blank-cam-policy-only: tracker + pointing get gray frames too.
     robot_blank = "none" if sanity.get("blank_cam_policy_only") else blank
@@ -991,8 +1175,16 @@ def run_episode_policy(
             raise ValueError(f"target_source must be pointing or spawn, got {target_source!r}")
         point_log: dict = {}
         table_z = float(meta.get("table_z", getattr(scene, "_table_z", 0.0)))  # calibrated constant
+        # Tracking runtime (control/track_runtime.py). Kalman mode (default) only reads + logs.
+        from control.track_runtime import TrackConfig, TrackRuntime
+
+        track_cfg = track_cfg if track_cfg is not None else TrackConfig()
+        runtime = TrackRuntime(track_cfg, mount=getattr(scene, "wrist_mount", None) if track_cfg.wrist else None,
+                               device=device)
+        meta["track_config"] = track_cfg.to_meta()
         meta["filter_warmup_frames"] = warm_filter(scene, est, point_fn=point_fn, table_z=table_z,
-                                                   blank=robot_blank, log=point_log)
+                                                   blank=robot_blank, log=point_log, runtime=runtime,
+                                                   n_before=filter_warmup_frames)
         meta["pointing"] = dict(point_log, **_pointing_diag(scene, meta, est, point_log))
         logging.info("target seed (%s): %s", target_source, meta["pointing"])
 
@@ -1054,6 +1246,14 @@ def run_episode_policy(
     log["v_ff"] = []
     log["delta_est"], log["hold_latched"], log["hold_confirmed"], log["est_valid"] = [], [], [], []
     log["est_pos"] = []  # estimator position (NaN = none yet): which object the tracker is on
+    # Diagnostics only (sim truth / reconstructed poses, never fed to the robot):
+    # target centre at the capture the estimate is for, wrist pose and target wrist box.
+    log["obj_pos_capture"], log["close_held_invalid"] = [], []
+    log["wrist_cam_pos_w"], log["wrist_cam_quat_wxyz"] = [], []
+    log["point_box_wrist"], log["point_wrist_valid"] = [], []
+    diag_mount = getattr(scene, "wrist_mount", None)
+    _size = getattr(scene, "_object_size", None)
+    diag_size = np.full(3, np.nan) if _size is None else np.asarray(_size, dtype=np.float64).reshape(3)
     log["d_k"], log["anchor"] = [], []  # anchored slots only (NaN on held slots)
     plan: deque = deque()  # buffer off: actions in play order
     steps_since_plan = n_exec  # buffer on: replan on the first step, then every n_exec steps
@@ -1148,23 +1348,37 @@ def run_episode_policy(
         # Filter arm: feed this frame to the camera filter so it can give us
         # its guess. Oracle and zero arms skip this (filt_state stays None).
         filt_state = None
+        trk = None  # TrackOut of this frame (filter arm)
         if est is not None:
             # shortcut: HSV+Kalman estimator; the learned fast tracker (TASKS 13) plugs in here,
             # returning the same ObjectState (position, velocity, covariance, timestamp, valid).
+            imgs_robot = _blank_images(imgs, robot_blank)
             filt_state = _filter_state_for_frame(
                 est,
-                _rgb_frame(_blank_images(imgs, robot_blank)["static_cam"]),
+                _rgb_frame(imgs_robot["static_cam"]),
                 t_c,  # capture clock (same value as the sim stamp), not object truth
                 hand=scene.get_ee_pose(),  # robot proprio (TCP pos, quat wxyz), never object truth
             )
+            # Tracking runtime: kalman mode hands filt_state back untouched (not substituted here);
+            # fusion mode returns the DualCamFuser state (static + wrist at this same capture).
+            trk = _step_runtime(runtime, scene, est, filt_state, imgs_robot, t_c, latched=hold.latched,
+                                point_fn=point_fn)
+            if runtime.cfg.mode != "kalman":
+                filt_state = trk.state
         # Policy-path estimate: filter arm never falls back to sim truth (oracle arm = explicit G1 truth).
         est_now = filt_state if est is not None else oracle_now
         if est_now is None or not bool(est_now.valid):
             n_est_invalid += 1
         if est_now is not None:
             last_est = est_now
+        # Re-anchor / latch source: the tracked p̂, or the wrist servo anchor when it is active
+        # (replaces p̂ XY, never added on top; z and v̂ stay the tracked ones).
+        anchor_src = last_est
+        if trk is not None and trk.servo_active and last_est is not None:
+            anchor_src = ObjectState(np.r_[trk.anchor_xy, last_est.position[2]], last_est.velocity.copy(),
+                                     last_est.covariance, last_est.timestamp, last_est.valid)
         # Latch / hold events at capture (§4.1.7), from the tracked object only.
-        hold.update(t_c, None if last_est is None else runtime_anchor(last_est, t_c),
+        hold.update(t_c, None if anchor_src is None else runtime_anchor(anchor_src, t_c),
                     None if last_est is None else last_est.velocity, scene.get_ee_pose()[0])
         batch, aux = build_obs_batch(
             scene,
@@ -1274,9 +1488,10 @@ def run_episode_policy(
         # Overlays and v̂ FF read the same estimate as the policy (None = none yet).
         ref_state = last_est
         if anchor_rel and act_np is not last_act and (ref_state is not None or hold.latched):
-            # d_k + anchor for the moment this slot runs: newest estimate, or the hold anchor.
+            # d_k + anchor for the moment this slot runs: newest estimate (servo anchor when
+            # active), or the hold anchor.
             act_np = np.asarray(act_np, dtype=np.float64).reshape(-1).copy()
-            anchor_k = runtime_anchor(ref_state, now_t, hold.anchor)
+            anchor_k = runtime_anchor(anchor_src, now_t, hold.anchor)
             log["d_k"].append(act_np[0:3].copy())
             log["anchor"].append(anchor_k.copy())
             act_np[0:3] += anchor_k
@@ -1322,6 +1537,20 @@ def run_episode_policy(
                 hold_pos, p0 = gate_hold
                 pos = hold_pos.copy()
                 pos[0:2] += (p_now - p0)[0:2]
+                grip, want_close = 1.0, False
+
+        # ----- VALID-TO-CLOSE (tracking runtime, --require-valid-to-close on) -----
+        # Keep the gripper open while the track is invalid and the wrist is not tracking
+        # (TrackOut.close_ok), first close only; times out after --close-gate-max-wait.
+        close_held_invalid = 0.0
+        if (trk is not None and runtime.cfg.require_valid_to_close and not vgate_done and want_close
+                and float(scene.get_gripper_open()) > 0.5):
+            if trk.close_ok or vgate_wait >= int(valid_close_max_wait):
+                vgate_done = True
+                vgate_log.append({"t": now_t, "wait": vgate_wait, "close_ok": bool(trk.close_ok)})
+            else:
+                vgate_wait += 1
+                close_held_invalid = 1.0
                 grip, want_close = 1.0, False
 
         # ----- P_s CLOSE RULE (Stage 1 overlay, eval only) -----
@@ -1635,6 +1864,22 @@ def run_episode_policy(
         log["hold_confirmed"].append(float(hold.held))
         log["est_valid"].append(float(est_now is not None and bool(est_now.valid)))
         log["est_pos"].append(np.full(3, np.nan) if est_now is None else np.asarray(est_now.position, float).copy())
+        log["obj_pos_capture"].append(np.asarray(oracle_now.position, dtype=np.float64).copy())
+        log["close_held_invalid"].append(close_held_invalid)
+        if trk is not None:
+            for k, v in trk.log.items():
+                log.setdefault(f"trk_{k}", []).append(float(v))
+        if diag_mount is not None:
+            from interfaces.wrist_cam import wrist_cam_pose_world, wrist_point_label
+
+            w_pos, w_quat = wrist_cam_pose_world(ee, ee_quat, diag_mount)
+            w_box, w_ok, _ = wrist_point_label(st.position, diag_size, ee, ee_quat, diag_mount)
+        else:
+            w_pos, w_quat, w_box, w_ok = np.full(3, np.nan), np.full(4, np.nan), np.full(4, np.nan), False
+        log["wrist_cam_pos_w"].append(w_pos)
+        log["wrist_cam_quat_wxyz"].append(w_quat)
+        log["point_box_wrist"].append(w_box)
+        log["point_wrist_valid"].append(bool(w_ok))
         # Log the exact 4 numbers the net saw (so a zero run shows all zeros).
         if cond is not None:
             log["conditioning"].append(np.asarray(cond, dtype=np.float64).copy())
@@ -1690,6 +1935,8 @@ def run_episode_policy(
     meta["n_est_invalid"] = int(n_est_invalid)
     meta["went_to"] = went_to(episode, meta)
     meta["tracker_on"] = tracker_on(episode, meta)
+    meta["track"] = track_episode_meta(runtime, episode, meta)
+    meta["track"]["valid_close_log"] = vgate_log
     meta["close_gate"] = close_gate
     meta["close_gate_log"] = gate_log
     meta["ps_close"] = ps_close
@@ -1855,6 +2102,7 @@ def _save_conditioning_trace(
         "n_hold_steps": meta.get("n_hold_steps"),
         "off_table": meta.get("off_table"),
         "timing": meta.get("timing"),
+        "track": meta.get("track"),
         **{k: meta[k] for k in ("max_stage", "z_max", "z_end", "z_min") if k in meta},
         **episode_for_json(episode),
     }
@@ -1929,6 +2177,9 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
                 pointing_head=getattr(args, "_pointing_head", None),
                 instruction_target=str(getattr(args, "instruction_target", "target")),
                 replay=(getattr(args, "_replay", None) or {}).get(int(seed)),
+                track_cfg=track_config_from_args(args),
+                filter_warmup_frames=resolve_warmup_frames(args),
+                valid_close_max_wait=int(getattr(args, "close_gate_max_wait", 8)),
                 inject_latency_s=float(getattr(args, "inject_latency_s", 0.0)),
                 close_time=getattr(args, "_close_time", None),
                 cond_shift=getattr(args, "cond_shift_m", None),
@@ -2061,6 +2312,7 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
             "init_vel": meta.get("init_vel"),
             "close_gate": meta.get("close_gate"),
             "close_gate_log": meta.get("close_gate_log"),
+            "track": meta.get("track"),
             "ps_close": meta.get("ps_close"),
             "ps_log": meta.get("ps_log"),
             "asset_seed": meta.get("asset_seed"),
@@ -2222,6 +2474,12 @@ def main() -> None:
 
     if args.cond_source == "filter" and bool(args.zero_conditioning):
         raise SystemExit("Choose only one of --zero-conditioning / --cond-source filter")
+    try:
+        track_config_from_args(args)  # fail fast on a bad --track-* combination / noise file
+    except (ValueError, TypeError, OSError) as ex:
+        raise SystemExit(f"tracking flags: {ex}") from ex
+    if (args.track_mode != "kalman" or args.require_valid_to_close == "on") and args.cond_source != "filter":
+        raise SystemExit("--track-mode fusion / --require-valid-to-close on need --cond-source filter")
     if (args.delta_est_bias or args.delta_est_jitter) and args.action_buffer != "on":
         # Only the timestamped buffer can absorb Δ − Δ_est; the plain queue plays
         # slot 0 regardless, so the Task 16 check would measure the wrong thing.
@@ -2254,6 +2512,10 @@ def main() -> None:
                  args.reflex, args.action_buffer, args.inject_latency_s, *args._close_time)
     if getattr(args, "device", None):
         cfg.setdefault("sim", {})["device"] = args.device
+    # --wrist-tilt-deg: rendered camera, expert depth lift and logs all read this.
+    from interfaces.wrist_cam import apply_tilt_override
+
+    apply_tilt_override(cfg, args.wrist_tilt_deg)
 
     args._replay = load_replay(args.replay_json, args.house_split) if args.replay_json else None
     if args._replay:
@@ -2283,6 +2545,12 @@ def main() -> None:
     logging.info("target source: %s (head %s)  blank_cam=%s policy_only=%s  instruction_target=%s",
                  args.target_source if args.cond_source == "filter" else "n/a (oracle)", args.pointing_head,
                  args.blank_cam, args.blank_cam_policy_only, args.instruction_target)
+    logging.info("tracking: mode=%s wrist=%s (%s) velocity=%s servo=%s (gap %.3f max %.3f) "
+                 "require_valid_to_close=%s noise=%s static_tracker=%s fast_head=%s repoint_after=%d",
+                 args.track_mode, args.wrist_track, args.wrist_tracker,
+                 args.velocity_source, args.wrist_servo, args.servo_gap_m, args.servo_max_m,
+                 args.require_valid_to_close, args.track_noise, args.static_tracker, args.fast_head_ckpt,
+                 args.repoint_after)
 
     # Start a fresh metrics file so old trials do not mix into this run.
     metrics_path = out_dir / "metrics.jsonl"
