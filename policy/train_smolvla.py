@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """Train SmolVLA on a Foresight LeRobot dataset.
 
-Images + robot pose + text + 4 live future numbers (XY p̂/v̂; fixed Δ from yaml + noise).
+Images + robot pose + text + 5 object numbers + Δ_est (DESIGN_V3 §4.1 contract).
 
 Step 2 of 3 (convert -> train -> infer).
 
 What the model reads each step:
   * 2 camera images (front + wrist) and a text task.
-  * 12 state numbers = 8 robot numbers + 4 object numbers
-    (where the object will be in XY, and its XY speed).
+  * 14 state numbers = 8 robot numbers + 5 object numbers (p̂ XYZ, v̂ XY) + Δ_est.
     Layout lives in policy/features.py. Eval / infer must build it the same way.
-What it learns: the next chunk of robot actions.
+What it learns: the chunk of moves d_k = u − a_k from t_c + Δ on (forecast frame).
 
-Each batch, policy/transforms.py rebuilds the 4 object numbers from perfect
-sim data and adds small noise. This is meant to make training less sensitive
-to small tracker errors.
+Each sample, policy/transforms.py draws Δ = s ticks (0–200 ms), rebuilds the
+object numbers and anchors from perfect sim data with the hold rule (one copy in
+policy/relabel.py) and adds small input noise.
+Defaults = claim path. Old fixed-Δ abs runs:
+  --no-claim-labels --action-frame abs --delta-min 0.25 --delta-max 0.25
 
 Only the small action part (the "expert") trains. Vision stays as it was
 shipped. If results are bad, fix data or the 4 numbers first.
@@ -28,6 +29,7 @@ Conda: dynamicVLA_training
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import sys
@@ -41,6 +43,8 @@ from tqdm import tqdm
 
 FORESIGHT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FORESIGHT_ROOT))
+
+from policy.transforms import TRAIN_DELTA_MAX_S, TRAIN_DELTA_MIN_S  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -74,10 +78,9 @@ def build_policy(
     *,
     chunk_size: int | None = None,
     n_action_steps: int | None = None,
-    frames: dict | None = None,
-    dataset_root: str | Path | None = None,
-    shift_steps_max: int = 0,
-    dt: float = 1.0 / 30.0,
+    aug,
+    dataset_root: str | Path,
+    stats_episodes: list[int],
 ):
     from lerobot.configs.types import FeatureType
     from lerobot.datasets.utils import dataset_to_policy_features
@@ -86,21 +89,12 @@ def build_policy(
 
     from policy.transforms import expand_state_stats, frame_stats, policy_features_for_model
 
-    # Tell the model its state is 12 numbers wide (8 robot + 4 object),
+    # Tell the model its state is 14 numbers wide (8 robot + 5 object + Δ_est),
     # and give it matching scaling stats. Skip this and shapes will not fit.
     features = policy_features_for_model(ds_meta.features)
-    stats = expand_state_stats(ds_meta.stats)
-    # Rel cond / delta action change what those columns mean: rescale them too.
-    if frames and dataset_root is not None:
-        stats = frame_stats(
-            stats,
-            dataset_root,
-            cond_frame=frames["cond_frame"],
-            action_frame=frames["action_frame"],
-            chunk_size=int(chunk_size or 25),
-            shift_steps_max=int(shift_steps_max),
-            dt=float(dt),
-        )
+    stats = expand_state_stats(ds_meta.stats, aug)
+    # ds_meta.stats cover ALL episodes: recompute every state/action stat from train only.
+    stats = frame_stats(stats, dataset_root, aug=aug, episodes=stats_episodes)
 
     policy_features = dataset_to_policy_features(features)
     cfg = SmolVLAConfig()
@@ -124,7 +118,7 @@ def build_policy(
     cfg.output_features = {
         k: ft for k, ft in policy_features.items() if ft.type is FeatureType.ACTION
     }
-    # Inputs = images + 12-number state. Output = action chunk.
+    # Inputs = images + 14-number state. Output = action chunk.
     # Load the full public SmolVLA checkpoint (vision language model is already inside).
     # Vision is frozen on purpose. Only the action expert learns.
     cfg.freeze_vision_encoder = True
@@ -189,12 +183,75 @@ def _make_loader(ds, args: argparse.Namespace, *, shuffle: bool) -> DataLoader:
     )
 
 
+def episode_houses(root: Path, n_episodes: int) -> dict[int, str]:
+    """Episode → sim json ``house_usd``, via meta/source_h5.jsonl and the H5's sibling .json."""
+    house: dict[int, str] = {}
+    for line in (root / "meta" / "source_h5.jsonl").read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if int(row["episode_index"]) < n_episodes:
+            meta = json.loads(Path(row["h5"]).with_suffix(".json").read_text())
+            house[int(row["episode_index"])] = str(meta["house_usd"])
+    missing = sorted(set(range(n_episodes)) - set(house))
+    if missing:
+        raise KeyError(f"no source_h5.jsonl row for episodes {missing[:5]} (of {len(missing)})")
+    return house
+
+
+def split_by_house(
+    root: Path, n_episodes: int, val_fraction: float, seed: int
+) -> tuple[list[int], list[int], dict]:
+    """Val = every episode of held-out houses (DESIGN_V3 §4.1 item 9).
+
+    Whole houses go to val (seeded shuffle) until val holds ≥ val_fraction of
+    the episodes; at least one house stays in train.
+    """
+    import random
+
+    house = episode_houses(root, n_episodes)
+    houses = sorted(set(house.values()))
+    random.Random(seed).shuffle(houses)
+    val_h: set[str] = set()
+    for h in houses[:-1]:
+        if sum(hh in val_h for hh in house.values()) >= float(val_fraction) * n_episodes:
+            break
+        val_h.add(h)
+    train = [e for e in range(n_episodes) if house[e] not in val_h]
+    val = [e for e in range(n_episodes) if house[e] in val_h]
+    return train, val, {"train_houses": len(houses) - len(val_h), "val_houses": len(val_h)}
+
+
+def split_from_file(root: Path, n_episodes: int, split_file: Path) -> tuple[list[int], list[int], dict]:
+    """Fixed house split (json lists ``train`` / ``val`` / ``test`` of house_usd).
+
+    Test-house episodes are returned in neither list: no training, no stats, no val.
+    A house in no list is an error (a silent drop would hide a wrong split file).
+    """
+    sp = json.loads(Path(split_file).read_text())
+    role = {h: r for r in ("train", "val", "test") for h in sp.get(r, [])}
+    house = episode_houses(root, n_episodes)
+    unknown = sorted({h for h in house.values() if h not in role})
+    if unknown:
+        raise KeyError(f"{len(unknown)} houses not in {split_file}, e.g. {unknown[0]}")
+    by = {r: [e for e in range(n_episodes) if role[house[e]] == r] for r in ("train", "val", "test")}
+    info = {
+        "split_file": str(split_file),
+        "train_houses": len({house[e] for e in by["train"]}),
+        "val_houses": len({house[e] for e in by["val"]}),
+        "test_houses_excluded": len({house[e] for e in by["test"]}),
+        "test_episodes_excluded": by["test"],
+    }
+    return by["train"], by["val"], info
+
+
 def train(args: argparse.Namespace) -> Path:
     from lerobot.datasets.factory import resolve_delta_timestamps
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 
     from policy.train_metrics import MetricsLogger, split_episodes
+    from policy.features import STATE_DIM
     from policy.transforms import AugConfig, PolicyDataset
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -211,15 +268,22 @@ def train(args: argparse.Namespace) -> Path:
     meta_ds = LeRobotDataset(repo_id=args.repo_id, root=root, episodes=[0])
     delta_timestamps = resolve_delta_timestamps(probe_cfg, meta_ds.meta)
     fps = float(meta_ds.meta.fps)
-    claim = bool(getattr(args, "claim_labels", False))
-    probe_aug = AugConfig(
+    claim = bool(args.claim_labels)
+    # Look-ahead Δ range + noise sizes for the object numbers (noise = robustness only).
+    aug = AugConfig(
         delta_min=args.delta_min,
         delta_max=args.delta_max,
+        pos_noise_std=args.pos_noise_std,
+        vel_noise_std=args.vel_noise_std,
+        seed=args.seed,
+        cond_frame=args.cond_frame,
+        action_frame=args.action_frame,
+        ee_noise_std=args.ee_noise_std,
         label_shift=claim,
         chunk_size=int(args.chunk_size),
         dt=1.0 / fps,
     )
-    extra = probe_aug.extra_action_steps()
+    extra = aug.extra_action_steps()
     if extra:
         # Claim labels start at t + Δ: load Δ_max more future actions, slice per sample.
         n_load = int(args.chunk_size) + extra
@@ -228,20 +292,27 @@ def train(args: argparse.Namespace) -> Path:
                     n_load, int(args.chunk_size), extra)
     n_ep = int(meta_ds.meta.total_episodes)
 
-    train_eps, val_eps = split_episodes(
-        n_ep,
-        args.val_fraction,
-        args.seed,
-        max_episodes=args.max_episodes,
-    )
+    if args.split_file:
+        n_use = n_ep if args.max_episodes is None else min(n_ep, max(1, int(args.max_episodes)))
+        train_eps, val_eps, houses = split_from_file(root, n_use, Path(args.split_file))
+    elif args.val_split == "house":
+        n_use = n_ep if args.max_episodes is None else min(n_ep, max(1, int(args.max_episodes)))
+        train_eps, val_eps, houses = split_by_house(root, n_use, args.val_fraction, args.seed)
+    else:
+        train_eps, val_eps = split_episodes(
+            n_ep, args.val_fraction, args.seed, max_episodes=args.max_episodes
+        )
+        houses = {}
     # One contiguous LeRobot load (0..N-1). Gappy episode filters break
-    # episode_data_index lookups, so train/val is a frame Subset on top.
-    use_eps = sorted(set(train_eps) | set(val_eps))
+    # episode_data_index lookups, so train/val is a frame Subset on top
+    # (excluded test episodes may sit in the range; no Subset reads them).
+    use_eps = list(range(max(set(train_eps) | set(val_eps)) + 1))
     logger.info(
-        "episode split: train=%d val=%d (every-N-th, val_fraction=%.3f "
-        "max_episodes=%s val_eps[:5]=%s ...)",
+        "episode split (%s): train=%d val=%d %s val_fraction=%.3f max_episodes=%s val_eps[:5]=%s",
+        args.val_split,
         len(train_eps),
         len(val_eps),
+        houses,
         args.val_fraction,
         args.max_episodes,
         val_eps[:5],
@@ -262,22 +333,7 @@ def train(args: argparse.Namespace) -> Path:
             out.extend(range(int(edi["from"][e]), int(edi["to"][e])))
         return out
 
-    # Look-ahead Δ + noise sizes for the 4 object numbers. Δ must match what
-    # the sim logged and what eval will use. Noise is for robustness only.
-    aug = AugConfig(
-        delta_min=args.delta_min,
-        delta_max=args.delta_max,
-        pos_noise_std=args.pos_noise_std,
-        vel_noise_std=args.vel_noise_std,
-        seed=args.seed,
-        cond_frame=args.cond_frame,
-        action_frame=args.action_frame,
-        ee_noise_std=args.ee_noise_std,
-        label_shift=claim,
-        chunk_size=int(args.chunk_size),
-        dt=1.0 / fps,
-    )
-    # Wrapper builds the 12-number state (with fresh noise) on every read.
+    # Wrapper builds the 14-number state (with fresh noise) on every read.
     ds_train = Subset(
         PolicyDataset(base, aug=aug, apply_aug=True),
         _frames_for(train_eps),
@@ -285,20 +341,8 @@ def train(args: argparse.Namespace) -> Path:
     loader = _make_loader(ds_train, args, shuffle=True)
     val_loader = None
     if val_eps:
-        # Val: rebuild the 4 numbers from oracle, but no train noise (cleaner signal).
-        aug_val = AugConfig(
-            delta_min=args.delta_min,
-            delta_max=args.delta_max,
-            pos_noise_std=0.0,
-            vel_noise_std=0.0,
-            seed=args.seed,
-            cond_frame=args.cond_frame,
-            action_frame=args.action_frame,
-            ee_noise_std=0.0,
-            label_shift=claim,
-            chunk_size=int(args.chunk_size),
-            dt=1.0 / fps,
-        )
+        # Val: same rule, no train noise (cleaner signal).
+        aug_val = dataclasses.replace(aug, pos_noise_std=0.0, vel_noise_std=0.0, ee_noise_std=0.0)
         ds_val = Subset(
             PolicyDataset(base, aug=aug_val, apply_aug=True),
             _frames_for(val_eps),
@@ -311,10 +355,9 @@ def train(args: argparse.Namespace) -> Path:
         pretrained=args.pretrained,
         chunk_size=args.chunk_size,
         n_action_steps=args.n_action_steps,
-        frames={"cond_frame": args.cond_frame, "action_frame": args.action_frame},
+        aug=aug,
         dataset_root=root,
-        shift_steps_max=extra,
-        dt=1.0 / fps,
+        stats_episodes=train_eps,
     )
     # Eval reads this next to every checkpoint to rebuild the same inputs.
     frames_meta = {
@@ -327,6 +370,13 @@ def train(args: argparse.Namespace) -> Path:
         "delta_min": args.delta_min,
         "delta_max": args.delta_max,
         "label_shift": claim,
+        "state_dim": STATE_DIM,  # 8 proprio + 5 cond + Δ_est (policy/features.py)
+        "contract": "DESIGN_V3 §4.1 2026-12-19",
+        "val_split": "file" if args.split_file else args.val_split,
+        **houses,
+        # Normalization stats were computed from exactly these episodes (train houses).
+        "stats_episodes": train_eps,
+        "val_episodes": val_eps,
     }
 
     def _save(path: Path) -> None:
@@ -507,7 +557,8 @@ def main() -> None:
     p.add_argument("--dataset-root", type=str, required=True)
     p.add_argument("--output-dir", type=str, required=True)
     # None → fill from smolvla.yaml after parse (CLI wins when set).
-    p.add_argument("--pretrained", type=str, default=None)
+    # Without SmolVLA weights the frozen VLM is random (load_vlm_weights=False): always start from them.
+    p.add_argument("--pretrained", type=str, default="lerobot/smolvla_base")
     p.add_argument("--steps", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--lr", type=float, default=None)
@@ -546,10 +597,11 @@ def main() -> None:
         "--policy-cfg",
         type=str,
         default=str(FORESIGHT_ROOT / "policy" / "configs" / "smolvla.yaml"),
-        help="YAML for train knobs + Δ / noise (CLI flags override when set)",
+        help="YAML for train knobs + noise (CLI flags override when set)",
     )
-    p.add_argument("--delta-min", type=float, default=None)
-    p.add_argument("--delta-max", type=float, default=None)
+    # Train Δ range (§4.1 item 4); the sim yaml policy_look_ahead_s does NOT set it.
+    p.add_argument("--delta-min", type=float, default=TRAIN_DELTA_MIN_S)
+    p.add_argument("--delta-max", type=float, default=TRAIN_DELTA_MAX_S)
     p.add_argument("--pos-noise-std", type=float, default=None)
     p.add_argument("--vel-noise-std", type=float, default=None)
     p.add_argument(
@@ -561,14 +613,29 @@ def main() -> None:
     p.add_argument(
         "--action-frame",
         choices=["abs", "delta", "forecast"],
-        default="abs",
-        help="delta: moves from the obs-frame hand; forecast: d_k = target − p̂_k",
+        default="forecast",
+        help="forecast: d_k = u − a_k (§4.1 anchor rule); delta: moves from the hand; abs: world",
     )
     p.add_argument(
         "--claim-labels",
-        action="store_true",
-        help="one Δ (whole ticks) per sample for token + labels; label chunk starts "
-        "at t + Δ; p̂z from the logged Z latch. Allows delta_min < delta_max.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="§4.1: one Δ (whole ticks) per sample for cond, Δ_est, roll-forward and labels; "
+        "label chunk starts at t + Δ; hold rule. --no-claim-labels = old fixed-Δ path.",
+    )
+    p.add_argument(
+        "--val-split",
+        choices=["house", "episode"],
+        default="house",
+        help="house: val episodes come only from held-out houses (§4.1 item 9); "
+        "episode: old every-N-th episode split",
+    )
+    p.add_argument(
+        "--split-file",
+        type=str,
+        default=None,
+        help="json with train/val/test house_usd lists (overrides --val-split): train houses train "
+        "and give the stats, val houses give val loss, test houses are excluded from both",
     )
     p.add_argument(
         "--ee-noise-std",
@@ -626,20 +693,15 @@ def main() -> None:
     if args.n_action_steps is None:
         args.n_action_steps = min(10, int(args.chunk_size))
 
-    # Any Δ / noise flag left empty is filled from the yaml (+ sim Δ).
+    # Any noise flag left empty is filled from the yaml (its sim Δ keys are ignored).
     aug = policy_aug_defaults(args.policy_cfg)
-    if args.delta_min is None:
-        args.delta_min = aug["delta_min"]
-    if args.delta_max is None:
-        args.delta_max = aug["delta_max"]
     if args.pos_noise_std is None:
         args.pos_noise_std = aug["pos_noise_std"]
     if args.vel_noise_std is None:
         args.vel_noise_std = aug["vel_noise_std"]
     if args.ee_noise_std is None:
         args.ee_noise_std = aug["ee_noise_std"]
-    # Δ is not one of the packed numbers yet. A spread of Δ would blur the
-    # position the model sees and it could not know which Δ was used.
+    # Old path: labels are not shifted by Δ, so a spread of Δ only blurs p̂.
     if abs(float(args.delta_min) - float(args.delta_max)) > 1e-12 and not args.claim_labels:
         raise SystemExit(
             "delta_min must equal delta_max while Δ is not packed "
@@ -658,9 +720,12 @@ def main() -> None:
         args.pretrained,
     )
     logger.info(
-        "aug from %s: delta=%.3f pos_noise=%.4f vel_noise=%.4f ee_noise=%.4f",
+        "aug from %s: delta_min=%.3f delta_max=%.3f claim=%s action_frame=%s pos_noise=%.4f vel_noise=%.4f ee_noise=%.4f",
         args.policy_cfg,
         args.delta_min,
+        args.delta_max,
+        args.claim_labels,
+        args.action_frame,
         args.pos_noise_std,
         args.vel_noise_std,
         args.ee_noise_std,

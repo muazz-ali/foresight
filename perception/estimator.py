@@ -15,7 +15,9 @@ from __future__ import annotations
 
 from typing import Any
 
+import cv2
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from interfaces.state import ObjectState
 from perception.camera import PinholeCamera
@@ -24,6 +26,48 @@ from perception.track import BlobTracker
 
 SEARCH_MARGIN_M = 0.03  # re-detect looks this far outside the object play area
 MAX_HALF_WIDTH_M = 0.035  # cans / bottles / cups stand tall but are at most ~7 cm wide
+# Franka hand as two boxes in the TCP frame (m; +z runs flange → fingertips, fingers open
+# along y): fingers (open or shut), then the palm. Padded: overlays on smoke demos.
+HAND_BOXES_M = (
+    ((-0.035, 0.035), (-0.055, 0.055), (-0.055, 0.005)),
+    ((-0.035, 0.035), (-0.105, 0.105), (-0.13, -0.045)),
+)
+
+HAND_GATE_R = 1.0  # gate when the hull is within this × the object's pixel radius of its centre
+
+
+def hand_polygons(camera: PinholeCamera, tcp_pos: np.ndarray, tcp_quat_wxyz: np.ndarray) -> list[np.ndarray]:
+    """Static-cam pixel hulls of the hand boxes at this TCP pose (robot proprio, no object truth)."""
+    R = Rotation.from_quat(np.asarray(tcp_quat_wxyz, dtype=np.float64), scalar_first=True).as_matrix()
+    p = np.asarray(tcp_pos, dtype=np.float64).reshape(3)
+    out = []
+    for bx in HAND_BOXES_M:
+        corners = np.array([[x, y, z] for x in bx[0] for y in bx[1] for z in bx[2]])
+        uv = np.array([camera.project(p + R @ c) for c in corners], dtype=np.float32)
+        out.append(cv2.convexHull(uv))
+    return out
+
+
+def box_centre_z(camera: PinholeCamera, box_px: np.ndarray, table_z: float) -> float:
+    """Object-centre height from a static-cam box + the table plane (no sim truth).
+
+    The box centre (u, v) is the projected object centre (pointing label), so the centre
+    lies on that pixel's ray. Model the object as a cube of half-size h resting on the
+    table (centre at table_z + h) and solve h so its projected box half-height = half_h.
+    Table height is a calibrated scene constant. Measured on the 711 smoke demos (GT
+    boxes, frame 0): bias -0.18 cm, |e| median 0.12 / max 0.68 cm (half_w px × range / fx
+    rule: +0.61 cm bias, max 1.99 cm). Raises ValueError if the ray misses the table.
+    """
+    u, v, _hw, hh = (float(x) for x in np.asarray(box_px, dtype=np.float64).reshape(4))
+    lo, hi = 0.002, 0.15
+    for _ in range(30):  # projected half-height grows with h along the ray: bisection
+        h = 0.5 * (lo + hi)
+        c = np.r_[camera.lift((u, v), float(table_z) + h), float(table_z) + h]
+        if camera.project_box(c, np.full(3, 2.0 * h))[3] > hh:
+            hi = h
+        else:
+            lo = h
+    return float(table_z) + 0.5 * (lo + hi)
 
 
 class StaticCamEstimator:
@@ -55,6 +99,7 @@ class StaticCamEstimator:
         self.last_uv: np.ndarray | None = None  # tracker output this frame (None = missed)
         self.last_lift_xy: np.ndarray | None = None  # corrected lift this frame (A5 / diag)
         self.n_redetects = 0
+        self.last_gated = False  # this frame skipped: hand over the object (``step(hand=...)``)
         # Blob centre ≠ projected geometric centre (lit face / silhouette).
         # Defaults fitted on AB_recordings_v4 (see the constructor defaults).
         self.uv_bias_px = np.asarray(uv_bias_px, dtype=np.float64).reshape(2)
@@ -91,6 +136,24 @@ class StaticCamEstimator:
         seg = np.array([self.camera.project(p + up), self.camera.project(p - up)])
         return self.tracker.start(rgb, self._uv_last, r_px=r_px, seg=seg)
 
+    def start_from_box(self, rgb: np.ndarray, box_px: np.ndarray, table_z: float) -> bool:
+        """Detector-once from a pointing box ``[u, v, half_w, half_h]`` px; no sim truth.
+
+        Seed pixel = box centre; tracker size from the box. ``plane_z`` from
+        ``box_centre_z`` (table height is a calibrated scene constant, like hardware).
+        """
+        self.kf = CVKalman(**self._kalman_kwargs)
+        self.n_redetects = 0
+        u, v, hw, hh = (float(x) for x in np.asarray(box_px, dtype=np.float64).reshape(4))
+        try:
+            self.plane_z = box_centre_z(self.camera, box_px, table_z)
+        except ValueError:  # box bottom at/above the horizon: not a table object
+            return False
+        self._uv_last = np.array([u, v])
+        r_px = max(min(hw, hh), 2.0)  # same seed rule as policy/train_pointing.seed_args
+        ext = max(hh - r_px, 0.0)
+        return self.tracker.start(rgb, self._uv_last, r_px=r_px, seg=np.array([[u, v - ext], [u, v + ext]]))
+
     def _in_play_area(self, uv: np.ndarray) -> bool:
         """True if this pixel, lifted to the table, lands in the play area (+ small margin)."""
         if self.search_xy_bounds is None:
@@ -118,11 +181,32 @@ class StaticCamEstimator:
             xy = xy - np.asarray(self.kf.x[2:4], dtype=np.float64) * self.centroid_lead_s
         return xy
 
-    def step(self, rgb: np.ndarray, t: float) -> ObjectState | None:
-        """One camera frame at time ``t``. None until the object has been seen once."""
+    def hand_occludes(self, uv: np.ndarray, hand: tuple[np.ndarray, np.ndarray]) -> bool:
+        """True if the hand's pixel hull touches the object disk around ``uv`` (r from frame-0 blob)."""
+        r = float(np.sqrt((self.tracker.ref_area or 0.0) / np.pi))
+        pt = (float(uv[0]), float(uv[1]))
+        return any(cv2.pointPolygonTest(h, pt, True) > -HAND_GATE_R * r for h in hand_polygons(self.camera, *hand))
+
+    def step(
+        self, rgb: np.ndarray, t: float, hand: tuple[np.ndarray, np.ndarray] | None = None
+    ) -> ObjectState | None:
+        """One camera frame at time ``t``. None until the object has been seen once.
+
+        ``hand`` = (TCP position, quat wxyz) from robot proprio. When the hand's image hull
+        touches the predicted object disk, the blob is only the uncovered part (its centre
+        slides away from the hand: smoke demos, 2 → 10 mm median over the last 15 frames
+        before close), so the frame is not measured and the filter coasts at constant
+        velocity (Mode 2 targets slide at constant speed); ``valid`` as usual (≤ max_coast_s).
+        """
+        self.last_gated = False
+        if hand is not None and self.kf.started:
+            uv_pred = self.camera.project(np.r_[self.kf.predict_xy(t), self.plane_z])
+            self.last_gated = self.hand_occludes(uv_pred, hand)
         # "Blind" = filter exists but ``valid`` is False (unseen too long).
         blind = self.kf.started and not self.kf.state(self.plane_z).valid
-        if blind:
+        if self.last_gated:
+            uv = None
+        elif blind:
             # Coast rule: past max_coast_s the old guess is stale — search the play area.
             uv = self.tracker.search(rgb, self._uv_last, self._in_play_area)
             if uv is not None:
@@ -143,5 +227,7 @@ class StaticCamEstimator:
         self.last_lift_xy = None if z is None else np.asarray(z, dtype=np.float64).copy()
         if uv is not None:
             self._uv_last = uv
-        self.kf.step(t, z)
+        # shortcut: no time cap on a hand-gated coast; a long hover drifts by |v err|·t
+        # (KF v̂ is 2–5 cm/s off after ~10 frames), cap it or fit v̂ longer if hovers fail.
+        self.kf.step(t, z, keep_velocity=self.last_gated)
         return self.kf.state(self.plane_z) if self.kf.started else None

@@ -4,13 +4,15 @@ This file is the one place that says what the numbers mean.
 Convert, train, and infer must all read the same layout from here.
 If they disagree, the model reads the wrong slots and fails with no error.
 
-What the policy sees as "state" (13 numbers today):
+What the policy sees as "state" (14 numbers):
   * 8 robot numbers: hand XYZ (3), hand rotation (4), gripper (1).
-  * 5 "future object" numbers: p̂x, p̂y, p̂z, vx, vy
-    (p̂z = grasp height; height changes p̂, not relative d_z).
-Numbers come from `interfaces.state` (CONDITIONING_LAYOUT).
+  * 5 "future object" numbers: p̂x, p̂y, p̂z, vx, vy (``interfaces.state``
+    CONDITIONING_LAYOUT). p̂z = object centre height (tracker), not the expert's
+    grasp latch. From the latch L: p̂ = frozen anchor, v = latched v̂; from hold H: v = 0.
+  * 1 Δ_est (s): the predicted delay the pack and the label chunk were built for
+    (DESIGN_V3 §3.1). Train: Δ = shift·dt; eval: the measured/expected delay.
 
-Delta (look-ahead) is baked into p̂ XY and is NOT packed separately.
+Label/anchor contract (2026-12-19): ``foresight_docs/DESIGN_V3.md`` §4.
 """
 
 from __future__ import annotations
@@ -21,7 +23,19 @@ from interfaces.state import CONDITIONING_DIM, CONDITIONING_LAYOUT
 PROPRIO_DIM = 8  # ee_pos(3) + ee_quat_wxyz(4) + gripper(1)
 ORACLE_DIM = 14  # perfect sim object state saved per frame (see ORACLE_NAMES)
 ACTION_DIM = 8   # same layout as PROPRIO: target hand pose + gripper
-STATE_DIM = PROPRIO_DIM + CONDITIONING_DIM  # 13 (8 proprio + 5 live cond)
+DELTA_EST_DIM = 1  # Δ_est seconds, last state slot
+STATE_DIM = PROPRIO_DIM + CONDITIONING_DIM + DELTA_EST_DIM  # 14
+DELTA_EST_NAME = "delta_est_s"
+# Per-frame latch / hold info written by convert (aux, never fed raw to the model),
+# DESIGN_V3 §4.1 item 3. L = anchor latch (first frame after the closed-gripper run
+# that leads to the hold starts), H = hold confirmed (first held frame):
+#   hold_anchor = object position at L (NaN if never held);
+#   latch_velocity = object XY velocity at L (NaN if never held);
+#   frames_to_latch = L − this frame index, frames_to_hold = H − this frame index
+#   (HOLD_NEVER if never held).
+HOLD_ANCHOR_NAMES = ["hold_x", "hold_y", "hold_z"]
+LATCH_VEL_NAMES = ["latch_vx", "latch_vy"]
+HOLD_NEVER = 1_000_000.0
 
 # Names are only labels for humans and LeRobot meta. Order must match the data.
 PROPRIO_NAMES = [
@@ -105,6 +119,26 @@ def make_features(*, include_aux: bool = True, include_pointing: bool = False) -
             "dtype": "float32",
             "shape": (ORACLE_DIM,),
             "names": ORACLE_NAMES,
+        }
+        features["observation.hold_anchor"] = {
+            "dtype": "float32",
+            "shape": (3,),
+            "names": HOLD_ANCHOR_NAMES,
+        }
+        features["observation.latch_velocity"] = {
+            "dtype": "float32",
+            "shape": (2,),
+            "names": LATCH_VEL_NAMES,
+        }
+        features["observation.frames_to_latch"] = {
+            "dtype": "float32",
+            "shape": (1,),
+            "names": ["frames_to_latch"],
+        }
+        features["observation.frames_to_hold"] = {
+            "dtype": "float32",
+            "shape": (1,),
+            "names": ["frames_to_hold"],
         }
     if include_pointing:
         # VLA pointing label (DESIGN_V3 §3): target centre + half box in static_cam px.

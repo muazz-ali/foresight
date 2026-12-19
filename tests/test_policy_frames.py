@@ -1,4 +1,7 @@
-"""Rel cond / delta action / hand noise: train-side wrapper and eval-side helpers agree."""
+"""Rel cond / delta action / hand noise: train-side wrapper and eval-side helpers agree.
+
+Old fixed-Δ path (label_shift=False); the claim path is tests/test_claim_labels.py.
+"""
 
 import numpy as np
 import pytest
@@ -32,20 +35,22 @@ class _Base:
 
 
 def _item(**kw):
-    cfg = AugConfig(pos_noise_std=0.0, vel_noise_std=0.0, **kw)
+    kw.setdefault("action_frame", "abs")
+    cfg = AugConfig(pos_noise_std=0.0, vel_noise_std=0.0, label_shift=False, delta_min=0.25, delta_max=0.25, **kw)
     return PolicyDataset(_Base(), aug=cfg, apply_aug=True)[0]
 
 
 def test_abs_frames_unchanged():
     it = _item()
-    np.testing.assert_allclose(it["observation.state"][8:].numpy(), COND, atol=1e-6)
+    np.testing.assert_allclose(it["observation.state"][8:13].numpy(), COND, atol=1e-6)
+    assert it["observation.state"][13] == pytest.approx(0.25)  # Δ_est
     np.testing.assert_allclose(it["action"][0, :3].numpy(), [0.50, 0.03, 0.05], atol=1e-6)
 
 
 def test_rel_cond_is_object_minus_hand_xy():
     it = _item(cond_frame="rel")
     want = cond_to_model(COND, EE, "rel")
-    np.testing.assert_allclose(it["observation.state"][8:].numpy(), want, atol=1e-6)
+    np.testing.assert_allclose(it["observation.state"][8:13].numpy(), want, atol=1e-6)
     np.testing.assert_allclose(want[:2], COND[:2] - EE[:2])
     np.testing.assert_allclose(want[2], COND[2])  # p̂z stays world
     np.testing.assert_allclose(want[3:], COND[3:])  # velocity stays world
@@ -71,7 +76,7 @@ def test_hand_noise_only_moves_the_read_hand():
 
 def test_zero_conditioning_stays_zero_in_rel_frame():
     it = _item(cond_frame="rel", zero_conditioning=True)
-    assert torch.count_nonzero(it["observation.state"][8:]) == 0
+    assert torch.count_nonzero(it["observation.state"][8:13]) == 0
 
 
 def test_bad_frame_names_raise():

@@ -87,8 +87,13 @@ class CVKalman:
         assert self.x is not None
         return self.x[:2] + self.x[2:] * max(float(t) - self.t, 0.0)
 
-    def step(self, t: float, z_xy: np.ndarray | None) -> None:
-        """Advance to time ``t``; fold in the table point ``z_xy`` if the tracker saw one."""
+    def step(self, t: float, z_xy: np.ndarray | None, keep_velocity: bool = False) -> None:
+        """Advance to time ``t``; fold in the table point ``z_xy`` if the tracker saw one.
+
+        ``keep_velocity``: the point is missing for a known reason (own hand over the
+        object), so a long coast keeps the straight-line guess instead of holding still.
+        ``valid`` still goes False past ``max_coast_s``.
+        """
         t = float(t)
         if self.x is None:
             # First point ever: trust its place, but say "speed unknown" (large doubt).
@@ -108,7 +113,7 @@ class CVKalman:
                 z_xy = None  # tracker slip: coast instead of chasing it
                 self.n_outliers += 1
         if z_xy is None:
-            if self.coast_s() > self.max_coast_s:
+            if self.coast_s() > self.max_coast_s and not keep_velocity:
                 # Blind too long: hold the last place (plan §6: hold, re-detect).
                 self.x[2:] = 0.0
             return

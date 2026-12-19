@@ -1,17 +1,19 @@
-"""Training helpers: fixed look-ahead + sensor noise; pack 12-D policy state.
+"""Training helpers: per-sample Δ + sensor noise; pack the 14-D policy state.
 
-“Conditioning” = the 4 live future numbers (XY p̂, XY v̂):
-  where the object will be (XY), and how fast it moves (XY).
+State = [8 proprio | 5 cond (p̂x, p̂y, p̂z, v̂x, v̂y) | Δ_est] (policy/features.py).
+Claim path (default) = DESIGN_V3 §4.1 items 4–8: one whole-tick shift s per sample
+builds the cond, the roll-forward proprio, Δ_est and the label chunk. The cond /
+anchor rule lives once in ``policy.relabel`` (eval imports the same functions).
 “Oracle state” = perfect sim pose saved each frame (14-D; Δ rebuild uses it).
-Δ default comes from the sim yaml (``policy_look_ahead_s``); noise from ``smolvla.yaml``.
+Δ default = 0–0.2 s, NOT the sim yaml ``policy_look_ahead_s``; noise from ``smolvla.yaml``.
 
 Why this file exists:
   * The saved data has clean, perfect numbers. A real camera + filter gives
-    slightly wrong ones. So at train time we rebuild the 4 numbers every time
+    slightly wrong ones. So at train time we rebuild the object numbers every time
     we read a frame and add a little random noise. This gives the model
     examples of small input errors during training.
-  * We glue the 4 numbers onto the 8 robot numbers -> the 12-number state.
-    Eval / deploy must build the same 12 numbers in the same order.
+  * We glue cond + Δ_est onto the 8 robot numbers -> the 14-number state.
+    Eval / deploy must build the same 14 numbers in the same order.
 """
 
 from __future__ import annotations
@@ -26,7 +28,8 @@ from torch.utils.data import Dataset
 
 from interfaces.config import policy_aug_defaults
 from interfaces.state import ObjectState, conditioning_vector
-from policy.features import CONDITIONING_DIM, PROPRIO_DIM, STATE_DIM
+from policy.features import CONDITIONING_DIM, DELTA_EST_NAME, PROPRIO_DIM, STATE_DIM
+from policy.relabel import anchors_for_chunk, cond_for_sample
 
 
 class _SizedMapDataset(Protocol):
@@ -36,43 +39,46 @@ class _SizedMapDataset(Protocol):
     def __getitem__(self, index: int) -> Any: ...
 
 
-# Default Δ (sim yaml policy_look_ahead_s) and noise sizes (smolvla.yaml).
-# No fallback: a missing yaml must raise, not train on stale numbers.
+# Noise sizes (smolvla.yaml). No fallback: a missing yaml must raise. Its delta_*
+# keys (sim policy_look_ahead_s = the expert's collect-time Δ) are NOT used here.
 _AUG_YAML = policy_aug_defaults()
+# Claim training Δ (§4.1 item 4): s ∈ {0..6} ticks = 0–200 ms, seen cells only.
+TRAIN_DELTA_MIN_S = 0.0
+TRAIN_DELTA_MAX_S = 0.2
 
 
 @dataclass
 class AugConfig:
-    """Fixed Δ (sim yaml) + sensor noise (``smolvla.yaml``).
+    """Per-sample Δ (packed as Δ_est) + sensor noise (``smolvla.yaml``).
 
-    Keep ``delta_min == delta_max`` while Δ is not packed — a spread only smears p̂.
-    Widen / pack Δ as a 5th number when deploy latency varies.
+    Old fixed-Δ runs: ``label_shift=False, action_frame="abs", delta_min=delta_max=0.25``.
     """
 
     # Look-ahead time in seconds: "where will the object be this far ahead?"
-    delta_min: float = _AUG_YAML["delta_min"]
-    delta_max: float = _AUG_YAML["delta_max"]
-    # Noise size (std dev) added to the 4 numbers: meters, and meters/second.
+    delta_min: float = TRAIN_DELTA_MIN_S
+    delta_max: float = TRAIN_DELTA_MAX_S
+    # Noise size (std dev) added to the cond inputs: meters, and meters/second.
     pos_noise_std: float = _AUG_YAML["pos_noise_std"]
     vel_noise_std: float = _AUG_YAML["vel_noise_std"]
     seed: int = 0  # makes the noise repeatable
-    zero_conditioning: bool = False  # eval sanity: force zeros on the 4 cond dims
+    zero_conditioning: bool = False  # eval sanity: force zeros on the 5 cond dims
     # Frames (see POLICY_FRAMES): "abs" = world numbers as before.
     # cond_frame "rel": p̂ minus hand XY ("object will be 2 cm ahead of you").
     # action_frame "delta": hand XYZ targets minus hand XYZ at the obs frame.
+    # action_frame "forecast": d_k = u_m − a_k with the §4.1 anchor rule.
     cond_frame: str = "abs"
-    action_frame: str = "abs"
+    action_frame: str = "forecast"
     # Noise (m) on the hand XYZ the model reads. Rel cond / delta action use the
     # clean hand, so this only stops "copy my hand + offset" shortcuts.
     ee_noise_std: float = _AUG_YAML["ee_noise_std"]
-    # Claim labels (off = old behaviour). When on:
-    #   * Δ is drawn ONCE per sample as a whole number of ticks (k_Δ·dt) and the
-    #     SAME Δ builds the token and the labels;
+    # Claim labels (§4.1; off = old behaviour). When on:
+    #   * Δ is drawn ONCE per sample as whole ticks s and the SAME s builds the
+    #     cond, Δ_est, the roll-forward proprio and the labels;
     #   * the label chunk starts at t + Δ (the motion when it lands), so the
     #     dataset must load chunk_size + max_shift_steps actions;
     #   * proprio = last command before t+Δ (act[shift−1]); shift=0 keeps measured;
-    #   * p̂z comes from the logged pack (collect-time Z latch), not the centre.
-    label_shift: bool = False
+    #   * cond / anchors = policy.relabel latch/hold rule; p̂z = object centre (not the expert latch).
+    label_shift: bool = True
     chunk_size: int = 25
     dt: float = 1.0 / 30.0
 
@@ -187,11 +193,33 @@ def augment_conditioning(
     return cond
 
 
-class PolicyDataset(Dataset):
-    """Wrap LeRobotDataset: append aug conditioning to proprio → 12-D state.
+def _last_np(x: Any) -> np.ndarray:
+    """Tensor / array → float64 numpy, last row if LeRobot gave an obs history (T, D)."""
+    if isinstance(x, torch.Tensor):
+        x = x.detach().cpu().numpy()
+    x = np.asarray(x, dtype=np.float64)
+    return x[-1] if x.ndim == 2 else x
 
-    Each read: take the 8 robot numbers, make 4 fresh noisy object numbers,
-    glue them (robot first, object last) -> 12 numbers. Drop the side data.
+
+# Side columns for train-time rebuilds; never model inputs. Pointing = the pointing
+# head's label (wired separately), so it stays in the item but is not a state input.
+AUX_KEYS = (
+    "observation.conditioning",
+    "observation.oracle_state",
+    "observation.hold_anchor",
+    "observation.latch_velocity",
+    "observation.frames_to_latch",
+    "observation.frames_to_hold",
+)
+NOT_MODEL_INPUTS = AUX_KEYS + ("observation.pointing",)
+
+
+class PolicyDataset(Dataset):
+    """Wrap LeRobotDataset: proprio + cond + Δ_est → 14-D state; shifted / relative labels.
+
+    Each read (claim path, §4.1): draw s ticks; cond and anchors from the latch/hold rule
+    (policy.relabel), noise on inputs only; proprio rolled to t+Δ; label chunk from
+    t+Δ as d_k = u_m − a_k; padded slots flagged in ``actions_id_pad``.
     """
 
     def __init__(
@@ -204,12 +232,15 @@ class PolicyDataset(Dataset):
         self.base = base
         self.aug = aug or AugConfig()
         self.apply_aug = bool(apply_aug)
+        if self.aug.action_frame == "forecast" and not self.aug.label_shift:
+            raise ValueError("action_frame='forecast' needs label_shift (the §4.1 shift + latch/hold rule)")
 
     def __len__(self) -> int:
         return len(self.base)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         item = dict(self.base[idx])
+        aug = self.aug
         state = item["observation.state"]
         if isinstance(state, torch.Tensor):
             state = state.detach().cpu().float()
@@ -218,66 +249,57 @@ class PolicyDataset(Dataset):
         # torch.initial_seed() differs per DataLoader worker and is redrawn each
         # epoch, so noise is fresh on every visit yet reproducible from --seed.
         # With num_workers=0 nothing varies it and the draw stays frozen.
-        rng = np.random.default_rng(
-            [self.aug.seed, int(idx), int(torch.initial_seed()) & 0xFFFFFFFF]
-        )
+        rng = np.random.default_rng([aug.seed, int(idx), int(torch.initial_seed()) & 0xFFFFFFFF])
 
         # LeRobot delta_timestamps may yield state as (T, D) — use last frame for proprio/cond.
         if state.ndim == 2:
-            state_last = state[-1]
-            state_seq = state
+            state_last, state_seq = state[-1], state
         else:
-            state_last = state
-            state_seq = None
+            state_last, state_seq = state, None
 
-        # Claim labels: one Δ (whole ticks) for token AND labels; p̂z from the log.
-        shared_delta: float | None = None
         shift = 0
-        p_hat_z: float | None = None
-        if self.aug.label_shift:
-            lo, hi = self.aug.shift_steps_range()
+        if aug.label_shift:
+            missing = [k for k in AUX_KEYS[1:] if k not in item]
+            if missing:
+                raise KeyError(f"label_shift needs {missing} (re-convert with policy/convert_h5.py)")
+            lo, hi = aug.shift_steps_range()
             shift = int(rng.integers(lo, hi + 1))
-            shared_delta = shift * float(self.aug.dt)
-            if "observation.conditioning" in item:
-                logged = item["observation.conditioning"]
-                if isinstance(logged, torch.Tensor):
-                    logged = logged.detach().cpu().numpy()
-                logged = np.asarray(logged, dtype=np.float64)
-                if logged.ndim == 2:
-                    logged = logged[-1]
-                if np.isfinite(logged[2]):
-                    p_hat_z = float(logged[2])
-
-        if self.apply_aug and "observation.oracle_state" in item:
-            oracle = item["observation.oracle_state"]
-            if isinstance(oracle, torch.Tensor):
-                oracle = oracle.detach().cpu().numpy()
-            oracle = np.asarray(oracle)
-            if oracle.ndim == 2:
-                oracle = oracle[-1]
-            cond = augment_conditioning(
-                oracle, rng=rng, cfg=self.aug, delta=shared_delta, p_hat_z=p_hat_z
-            )
-        elif "observation.conditioning" in item:
-            # No oracle to rebuild from: use the saved clean 4 numbers as they are.
-            cond = item["observation.conditioning"]
-            if isinstance(cond, torch.Tensor):
-                cond = cond.detach().cpu().numpy()
-            cond = np.asarray(cond)
-            if cond.ndim == 2:
-                cond = cond[-1]
-            if self.aug.zero_conditioning:
-                cond = np.zeros_like(cond)
+            delta = shift * float(aug.dt)
+            oracle = _last_np(item["observation.oracle_state"])
+            p, v = oracle[0:3], oracle[3:6]
+            hold = _last_np(item["observation.hold_anchor"])
+            v_latch = _last_np(item["observation.latch_velocity"])
+            ftl = float(_last_np(item["observation.frames_to_latch"]).reshape(-1)[0])
+            fth = float(_last_np(item["observation.frames_to_hold"]).reshape(-1)[0])
+            cond = cond_for_sample(p, v, hold, v_latch, ftl, fth, shift, aug.dt)
+            if self.apply_aug:
+                cond[0:3] += rng.normal(0.0, aug.pos_noise_std, size=3)
+                if fth > 0:  # after H the runtime v̂ is exactly 0
+                    cond[3:5] += rng.normal(0.0, aug.vel_noise_std, size=2)
+            if aug.zero_conditioning:
+                cond = np.zeros(CONDITIONING_DIM, dtype=np.float64)
         else:
-            raise KeyError(
-                "PolicyDataset needs observation.oracle_state or observation.conditioning"
-            )
-        if self.aug.label_shift and "action" in item:
+            # Old fixed-Δ path (reproduce pre-§4.1 runs): unshifted labels.
+            delta = float(rng.uniform(aug.delta_min, aug.delta_max))
+            if self.apply_aug and "observation.oracle_state" in item:
+                cond = augment_conditioning(
+                    _last_np(item["observation.oracle_state"]), rng=rng, cfg=aug, delta=delta
+                )
+            elif "observation.conditioning" in item:
+                # No oracle to rebuild from: use the saved clean numbers as they are.
+                cond = _last_np(item["observation.conditioning"])
+                if aug.zero_conditioning:
+                    cond = np.zeros_like(cond)
+            else:
+                raise KeyError("PolicyDataset needs observation.oracle_state or observation.conditioning")
+
+        pad = item.get("action_is_pad")
+        if aug.label_shift and "action" in item:
             # Label chunk = motions from t+Δ on. Proprio = last command already
             # executed *before* t+Δ (same Δ as the token). Using act_all[shift]
             # would equal label[0] and let the net copy input → first output.
             # shift=0 (Δ < h/2): keep the measured state at t_c.
-            n = int(self.aug.chunk_size)
+            n = int(aug.chunk_size)
             act_all = torch.as_tensor(item["action"], dtype=torch.float32)
             if act_all.shape[0] < shift + n:
                 raise ValueError(
@@ -294,136 +316,121 @@ class PolicyDataset(Dataset):
                     state_last = state_last.clone()
                     state_last[:PROPRIO_DIM] = rolled
             item["action"] = act_all[shift : shift + n].clone()
-            if "action_is_pad" in item:
-                item["action_is_pad"] = torch.as_tensor(item["action_is_pad"])[shift : shift + n]
+            if pad is not None:
+                pad = torch.as_tensor(pad)[shift : shift + n]
+                item["action_is_pad"] = pad
+        if pad is not None:
+            # SmolVLA (LeRobot 0.3.3) masks the loss with "actions_id_pad", not the
+            # dataset's "action_is_pad": without this, padded slots train (§4.1 item 8).
+            item["actions_id_pad"] = torch.as_tensor(pad, dtype=torch.bool)
+
         # Frames: rel cond uses (possibly rolled) hand; action_frame chooses the subtract base.
         ee_clean = state_last[0:3].numpy().astype(np.float64)
-        if not self.aug.zero_conditioning:
-            cond = cond_to_model(cond, ee_clean, self.aug.cond_frame)
-        if self.aug.action_frame != "abs" and "action" in item:
+        if not aug.zero_conditioning:
+            cond = cond_to_model(cond, ee_clean, aug.cond_frame)
+        if aug.action_frame != "abs" and "action" in item:
             act = torch.as_tensor(item["action"], dtype=torch.float32).clone()
-            if self.aug.action_frame == "delta":
+            if aug.action_frame == "delta":
                 # d = target − hand_now (old V2 path).
                 act[..., 0:3] -= torch.as_tensor(ee_clean, dtype=torch.float32)
-            elif self.aug.action_frame == "forecast":
-                # d_k = target_k − p̂_k (claim Step 4). Needs oracle + Δ.
-                if "observation.oracle_state" not in item:
-                    raise KeyError(
-                        "action_frame='forecast' needs observation.oracle_state"
-                    )
-                from interfaces.forecast import forecast_horizon
-                from policy.relabel import actions_to_forecast_rel
-
-                oracle = item["observation.oracle_state"]
-                if isinstance(oracle, torch.Tensor):
-                    oracle = oracle.detach().cpu().numpy()
-                oracle = np.asarray(oracle)
-                if oracle.ndim == 2:
-                    oracle = oracle[-1]
-                st = oracle_flat_to_state(oracle)
-                if shared_delta is not None:
-                    delta = shared_delta
-                else:
-                    delta = float(rng.uniform(self.aug.delta_min, self.aug.delta_max))
-                act_np = act.detach().cpu().numpy()
-                # Support (8,) single step or (T, 8) chunk.
-                single = act_np.ndim == 1
-                if single:
-                    act_np = act_np.reshape(1, -1)
-                forecasts = forecast_horizon(
-                    st, delta, dt=float(self.aug.dt), n=act_np.shape[0], p_hat_z=p_hat_z
-                )
-                act_np = actions_to_forecast_rel(act_np, forecasts)
-                if single:
-                    act_np = act_np.reshape(-1)
-                act = torch.as_tensor(act_np, dtype=torch.float32)
+            elif aug.action_frame == "forecast":
+                # d_k = u_m − a_k (§4.1 item 6, clean oracle anchors).
+                anchors = anchors_for_chunk(p, v, hold, ftl, shift + np.arange(act.shape[0]), aug.dt)
+                act[:, 0:3] -= torch.as_tensor(anchors, dtype=torch.float32)
             else:
-                raise ValueError(
-                    f"action_frame must be abs|delta|forecast, got {self.aug.action_frame!r}"
-                )
+                raise ValueError(f"action_frame must be abs|delta|forecast, got {aug.action_frame!r}")
             item["action"] = act
-        if self.apply_aug and self.aug.ee_noise_std > 0:
+        if self.apply_aug and aug.ee_noise_std > 0:
             # Noisy copy of the hand XYZ only in what the model reads.
-            shake = torch.as_tensor(
-                rng.normal(0.0, self.aug.ee_noise_std, size=3), dtype=torch.float32
-            )
+            shake = torch.as_tensor(rng.normal(0.0, aug.ee_noise_std, size=3), dtype=torch.float32)
             if state_seq is not None:
                 state_seq = state_seq.clone()
                 state_seq[..., 0:3] += shake
             else:
                 state_last = state_last.clone()
                 state_last[0:3] += shake
-        cond_t = torch.as_tensor(cond, dtype=torch.float32).reshape(CONDITIONING_DIM)
-        # Glue: [8 robot | 4 object] -> 12. Order matters; infer must match.
+        # Glue: [8 robot | 5 object | Δ_est] -> 14. Order matters; infer must match.
+        tail = torch.as_tensor(np.append(cond, delta), dtype=torch.float32).reshape(STATE_DIM - PROPRIO_DIM)
         if state_seq is not None:
-            # Broadcast same aug conditioning across obs history (usually T=1).
-            cond_rep = cond_t.unsqueeze(0).expand(state_seq.shape[0], -1)
-            item["observation.state"] = torch.cat(
-                [state_seq.reshape(-1, PROPRIO_DIM), cond_rep], dim=-1
-            )
+            # Broadcast the same cond across obs history (usually T=1).
+            tail_rep = tail.unsqueeze(0).expand(state_seq.shape[0], -1)
+            item["observation.state"] = torch.cat([state_seq.reshape(-1, PROPRIO_DIM), tail_rep], dim=-1)
         else:
-            item["observation.state"] = torch.cat(
-                [state_last.reshape(PROPRIO_DIM), cond_t], dim=-1
-            )
+            item["observation.state"] = torch.cat([state_last.reshape(PROPRIO_DIM), tail], dim=-1)
         assert item["observation.state"].shape[-1] == STATE_DIM
 
         # Drop aux keys so Normalize / SmolVLA only see state + images + action.
-        item.pop("observation.conditioning", None)
-        item.pop("observation.oracle_state", None)
+        for k in AUX_KEYS:
+            item.pop(k, None)
         return item
 
 
 def policy_features_for_model(raw_features: dict) -> dict:
     """Shrink dataset meta features to what SmolVLA should consume.
 
-    Tells the model: state is 12 wide, not 8. Side data is hidden.
+    Tells the model: state is 14 wide (8 robot + 5 object + Δ_est). Side data is hidden.
     """
     out = {}
     for k, v in raw_features.items():
-        if k in ("observation.conditioning", "observation.oracle_state"):
+        if k in NOT_MODEL_INPUTS:
             continue
         if k.startswith("observation.") or k == "action" or k.startswith("observation.images"):
             out[k] = dict(v)
     st = dict(out["observation.state"])
     st["shape"] = (STATE_DIM,)
-    st["names"] = list(st.get("names") or []) + [f"cond_{i}" for i in range(CONDITIONING_DIM)]
+    st["names"] = (
+        list(st.get("names") or []) + [f"cond_{i}" for i in range(CONDITIONING_DIM)] + [DELTA_EST_NAME]
+    )
     out["observation.state"] = st
     return out
 
 
-def expand_state_stats(stats: dict) -> dict:
-    """Pad observation.state stats for concatenated proprio + conditioning dims.
+def _delta_est_stats(aug: AugConfig) -> dict:
+    """Δ_est stats: discrete uniform over s ticks (claim) or continuous uniform (old path)."""
+    if aug.label_shift:
+        lo, hi = aug.shift_steps_range()
+        n = hi - lo + 1
+        mean, std = 0.5 * (lo + hi) * aug.dt, aug.dt * np.sqrt((n * n - 1) / 12.0)
+        mn, mx = lo * aug.dt, hi * aug.dt
+    else:
+        mn, mx = float(aug.delta_min), float(aug.delta_max)
+        mean, std = 0.5 * (mn + mx), (mx - mn) / np.sqrt(12.0)
+    # Constant Δ_est (fixed-Δ run): unit std so an eval Δ change cannot blow the input up.
+    return {k: np.float32(x) for k, x in
+            {"min": mn, "max": mx, "mean": mean, "std": std if std > 0 else 1.0}.items()}
+
+
+def expand_state_stats(stats: dict, aug: AugConfig | None = None) -> dict:
+    """Pad observation.state stats for concatenated proprio + cond + Δ_est dims.
 
     The model scales each input with saved min/max/mean/std. Saved stats only
-    cover 8 robot numbers, so we add the 4 object numbers' stats to make 12.
+    cover 8 robot numbers, so we add the 5 object numbers (logged-pack stats;
+    ``frame_stats`` replaces them with the §4.1 rule) and Δ_est to make 14.
     The same stats must be used at train and infer.
     """
+    aug = aug or AugConfig()
+    out = {k: v for k, v in stats.items() if k not in AUX_KEYS}
     if "observation.state" not in stats:
-        return {
-            k: v
-            for k, v in stats.items()
-            if k not in ("observation.conditioning", "observation.oracle_state")
-        }
-
-    out = {
-        k: v
-        for k, v in stats.items()
-        if k not in ("observation.conditioning", "observation.oracle_state")
-    }
+        return out
     st = {k: np.asarray(v) for k, v in stats["observation.state"].items()}
     cond = stats.get("observation.conditioning")
     if cond is None:
-        # No saved stats for the 4 numbers: use a simple 0/1 fallback.
+        # No saved stats for the object numbers: use a simple 0/1 fallback.
         zeros = np.zeros(CONDITIONING_DIM, dtype=np.float32)
         ones = np.ones(CONDITIONING_DIM, dtype=np.float32)
-        cond_stats = {"min": zeros, "max": ones, "mean": zeros, "std": ones, "count": st.get("count")}
+        cond_stats = {"min": zeros, "max": ones, "mean": zeros, "std": ones}
     else:
         cond_stats = {k: np.asarray(v) for k, v in cond.items()}
+    dstats = _delta_est_stats(aug)
 
     merged = {}
     for key in ("min", "max", "mean", "std"):
         merged[key] = np.concatenate(
-            [st[key].reshape(-1)[:PROPRIO_DIM], cond_stats[key].reshape(-1)[:CONDITIONING_DIM]]
+            [
+                st[key].reshape(-1)[:PROPRIO_DIM],
+                cond_stats[key].reshape(-1)[:CONDITIONING_DIM],
+                [dstats[key]],
+            ]
         ).astype(np.float32)
     if "count" in st:
         merged["count"] = st["count"]
@@ -435,104 +442,109 @@ def frame_stats(
     stats: dict,
     dataset_root: str | Path,
     *,
-    cond_frame: str,
-    action_frame: str,
-    chunk_size: int,
+    aug: AugConfig,
+    episodes: list[int],
     n_samples: int = 400_000,
     seed: int = 0,
-    shift_steps_max: int = 0,
-    dt: float = 1.0 / 30.0,
 ) -> dict:
-    """Replace normalization stats for rel cond / delta action (abs frames: unchanged).
+    """Normalization stats from the TRAIN ``episodes`` only, as the training samples have them.
 
-    ``stats`` is the 12-D output of ``expand_state_stats``. Reads only the number
-    columns of the LeRobot parquet files (no images), so it takes seconds.
-    Delta action = action[t+k] - hand[t], k in [0, chunk), clipped at episode end,
-    the same pairing the chunked training samples use.
+    SmolVLA (LeRobot 0.3.3) normalizes STATE and ACTION with MEAN_STD and leaves
+    images IDENTITY, so every state / action stat is recomputed here from the
+    parquet files of ``episodes`` (val / test houses must not leak in):
+      * proprio 0:8 and action columns: all frames of those episodes;
+      * cond 8:13: ``cond_for_sample`` (claim) or the logged pack, + rel frame;
+      * Δ_est: analytic, from ``expand_state_stats``;
+      * action XYZ: forecast ``u[t+s+k] − a_k`` / delta, skipping padded slots.
+    ``stats`` is the 14-D output of ``expand_state_stats``. Reads only the number
+    columns (no images), so it takes seconds.
     """
-    if cond_frame == "abs" and action_frame == "abs":
-        return stats
+    import json
+
     import pyarrow.parquet as pq
 
-    files = sorted(Path(dataset_root).glob("data/*/*.parquet"))
-    if not files:
-        raise FileNotFoundError(f"no parquet under {dataset_root}/data")
-    states, conds, acts, ep_start, ep_len = [], [], [], [], []
+    cond_frame, action_frame = aug.cond_frame, aug.action_frame
+    root = Path(dataset_root)
+    info_p = root / "meta" / "info.json"
+    info = json.loads(info_p.read_text()) if info_p.is_file() else {}
+    tmpl = info.get("data_path", "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet")
+    chunk_n = int(info.get("chunks_size", 1000))
+    eps = sorted({int(e) for e in episodes})
+    if not eps:
+        raise ValueError("frame_stats needs at least one train episode")
+    files = [root / tmpl.format(episode_chunk=e // chunk_n, episode_index=e) for e in eps]
+    missing = [f for f in files if not f.is_file()]
+    if missing:
+        raise FileNotFoundError(f"no parquet for {len(missing)} train episodes, e.g. {missing[0]}")
+    cols = ["observation.state", "observation.conditioning", "action"]
+    if aug.label_shift:
+        cols += list(AUX_KEYS[1:])
+    data: dict[str, list] = {c: [] for c in cols}
+    ep_start, ep_len = [], []
     n = 0
-    for f in files:
-        t = pq.read_table(f, columns=["observation.state", "observation.conditioning", "action"])
-        s = np.stack(t.column("observation.state").to_numpy(zero_copy_only=False))
-        states.append(s)
-        conds.append(np.stack(t.column("observation.conditioning").to_numpy(zero_copy_only=False)))
-        acts.append(np.stack(t.column("action").to_numpy(zero_copy_only=False)))
-        ep_start.append(np.full(len(s), n))
-        ep_len.append(np.full(len(s), len(s)))
-        n += len(s)
-    S, C, A = np.concatenate(states), np.concatenate(conds), np.concatenate(acts)
-    start, length = np.concatenate(ep_start), np.concatenate(ep_len)
+    for f in files:  # one parquet per episode (LeRobot v2.1)
+        t = pq.read_table(f, columns=cols)
+        for c in cols:
+            data[c].append(np.stack(t.column(c).to_numpy(zero_copy_only=False)).astype(np.float64))
+        m = len(data[cols[0]][-1])
+        ep_start.append(np.full(m, n))
+        ep_len.append(np.full(m, m))
+        n += m
+    D = {c: np.concatenate(v) for c, v in data.items()}
+    S, C, A = D["observation.state"], D["observation.conditioning"], D["action"]
+    end = np.concatenate(ep_start) + np.concatenate(ep_len)  # one past the episode's last frame
 
-    def _summ(x: np.ndarray) -> dict:
+    def _summ(x: np.ndarray, floor: float = 1e-6) -> dict:
         return {
             "min": x.min(0).astype(np.float32),
             "max": x.max(0).astype(np.float32),
             "mean": x.mean(0).astype(np.float32),
-            "std": np.maximum(x.std(0), 1e-6).astype(np.float32),
+            "std": np.maximum(x.std(0), floor).astype(np.float32),
         }
 
-    out = dict(stats)
-    st = {k: np.asarray(v).copy() for k, v in stats["observation.state"].items()}
+    rng = np.random.default_rng(seed)
+    t = rng.integers(0, len(S), size=min(n_samples, len(S)))
+    lo, hi = aug.shift_steps_range() if aug.label_shift else (0, 0)
+    s = rng.integers(lo, hi + 1, size=len(t))
+    k = rng.integers(0, int(aug.chunk_size), size=len(t))
+    if aug.label_shift:
+        O, H, VL = D["observation.oracle_state"], D["observation.hold_anchor"], D["observation.latch_velocity"]
+        FL = D["observation.frames_to_latch"].reshape(-1)
+        FH = D["observation.frames_to_hold"].reshape(-1)
+        cond = cond_for_sample(O[t, 0:3], O[t, 3:6], H[t], VL[t], FL[t], FH[t], s, aug.dt)
+        # Rel frame subtracts the hand the model reads: rolled act[s−1] when s ≥ 1.
+        hand = np.where((s >= 1)[:, None], A[np.minimum(t + s - 1, end[t] - 1), 0:2], S[t, 0:2])
+    else:
+        cond, hand = C[t].copy(), S[t, 0:2]
     if cond_frame == "rel":
-        rel = C.copy()
-        rel[:, 0:2] -= S[:, 0:2]
-        cs = _summ(rel)
-        for k in ("min", "max", "mean", "std"):
-            st[k][PROPRIO_DIM:] = cs[k]
+        cond[:, 0:2] -= hand
+
+    out = {kk: v for kk, v in stats.items() if kk not in ("observation.state", "action")}
+    st = {kk: np.asarray(stats["observation.state"][kk], dtype=np.float32).copy()
+          for kk in ("min", "max", "mean", "std")}
+    # Constant proprio / action columns keep std 0, as LeRobot's own stats do.
+    ps, cs = _summ(S[:, :PROPRIO_DIM], floor=0.0), _summ(cond)
+    for kk in st:
+        st[kk][:PROPRIO_DIM] = ps[kk]
+        st[kk][PROPRIO_DIM : PROPRIO_DIM + CONDITIONING_DIM] = cs[kk]
+    st["count"] = np.array([len(S)])
     out["observation.state"] = st
-    if action_frame == "delta":
-        rng = np.random.default_rng(seed)
-        t = rng.integers(0, len(S), size=min(n_samples, len(S)))
-        k = rng.integers(0, chunk_size, size=len(t))
-        j = np.minimum(t + k, start[t] + length[t] - 1)
-        d = A[j].copy()
-        d[:, 0:3] -= S[t, 0:3]
-        a_old = {kk: np.asarray(v) for kk, v in stats["action"].items()}
-        a_new = _summ(d)
-        # Rotation / gripper columns keep their original stats (std 0 stays 0).
+
+    a_new = _summ(A, floor=0.0)
+    if action_frame != "abs":
+        m = t + s + k
+        ok = m < end[t]  # padded slots are masked out of the loss: keep them out of the stats
+        if action_frame == "delta":
+            base = np.where((s >= 1)[:, None], A[np.minimum(t + s - 1, end[t] - 1), 0:3], S[t, 0:3])
+        elif action_frame == "forecast":
+            base = anchors_for_chunk(O[t, 0:3], O[t, 3:6], H[t], FL[t], (s + k)[:, None], aug.dt)[:, 0]
+        else:
+            raise ValueError(f"action_frame must be abs|delta|forecast, got {action_frame!r}")
+        d = A[m[ok]].copy()
+        d[:, 0:3] -= base[ok]
+        xyz = _summ(d[:, 0:3])
         for kk in ("min", "max", "mean", "std"):
-            col = a_old[kk].astype(np.float32).copy()
-            col[0:3] = a_new[kk][0:3]
-            a_new[kk] = col
-        if "count" in a_old:
-            a_new["count"] = a_old["count"]
-        out["action"] = a_new
-    elif action_frame == "forecast":
-        # d = action[t + s + k] − p̂_k, p̂_k = p_t + v_t·(s + k)·dt, Z = logged p̂z.
-        O = np.concatenate(
-            [
-                np.stack(pq.read_table(f, columns=["observation.oracle_state"])
-                         .column("observation.oracle_state").to_numpy(zero_copy_only=False))
-                for f in files
-            ]
-        )
-        rng = np.random.default_rng(seed)
-        t = rng.integers(0, len(S), size=min(n_samples, len(S)))
-        s_hi = max(0, int(shift_steps_max))
-        s = rng.integers(0, s_hi + 1, size=len(t))
-        k = rng.integers(0, chunk_size, size=len(t))
-        j = np.minimum(t + s + k, start[t] + length[t] - 1)
-        lead = (s + k) * float(dt)
-        p_hat = O[t, 0:3] + O[t, 3:6] * lead[:, None]
-        pz = C[t, 2]
-        p_hat[:, 2] = np.where(np.isfinite(pz), pz, O[t, 2])
-        d = A[j].copy()
-        d[:, 0:3] -= p_hat
-        a_old = {kk: np.asarray(v) for kk, v in stats["action"].items()}
-        a_new = _summ(d)
-        for kk in ("min", "max", "mean", "std"):
-            col = a_old[kk].astype(np.float32).copy()
-            col[0:3] = a_new[kk][0:3]
-            a_new[kk] = col
-        if "count" in a_old:
-            a_new["count"] = a_old["count"]
-        out["action"] = a_new
+            a_new[kk][0:3] = xyz[kk]
+    a_new["count"] = np.array([len(A)])
+    out["action"] = a_new
     return out

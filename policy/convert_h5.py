@@ -4,9 +4,12 @@ Step 1 of 3 (convert -> train -> infer). Sim writes one H5 + one JSON per
 episode. Training wants a LeRobot dataset. This file copies frames over.
 
 Layout rule: the slots here come from policy/features.py. 
-We store the 8 robot numbers as "state", and keep the 4 object numbers ("conditioning")
-and the perfect object pose ("oracle_state") on the side. Training glues
-them into the 12-number state. Do not glue here, or noise cannot be added later.
+We store the 8 robot numbers as "state", and keep the 5 object numbers ("conditioning"),
+the perfect object pose ("oracle_state") and the latch / hold columns on the side. Training glues
+them into the 14-number state. Do not glue here, or noise cannot be added later.
+
+Alignment (DESIGN_V3 §4.1): H5 row i logs obs after step i but the command executed in
+step i, so frame j = obs row j with label = command row j+1; the last row is dropped.
 """
 
 from __future__ import annotations
@@ -25,11 +28,13 @@ from policy.features import (
     ACTION_DIM,
     CONDITIONING_DIM,
     DEFAULT_FPS,
+    HOLD_NEVER,
     ORACLE_DIM,
     PROPRIO_DIM,
     default_language,
     make_features,
 )
+from policy.relabel import episode_latch
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +94,22 @@ def clean_reject_reason(meta: dict, f) -> str | None:
     return _rule(episode, meta.get("retries"))
 
 
+def b1_reject_reason(meta: dict, f, fps: int = DEFAULT_FPS) -> str | None:
+    """B1 failure mode (None = pass): collect's success flag is looser (no 1 s hold check)."""
+    from eval.b1_success import b1_success
+
+    episode = {k: np.asarray(f[k][:]) for k in ("stage", "object_pos", "ee_pos", "object_vel", "container_pos")}
+    ok, mode = b1_success(episode, meta, z_table=float(meta.get("table_z", 0.0)), dt=1.0 / fps)
+    return None if ok else (mode or "other")
+
+
 def list_success_episodes(
-    input_dir: Path, *, success_only: bool = True, clean_only: bool = False
+    input_dir: Path,
+    *,
+    success_only: bool = True,
+    clean_only: bool = False,
+    b1_filter: bool = True,
+    max_speed: float | None = 0.2,
 ) -> list[tuple[Path, Path]]:
     """Return (h5, json) pairs under input_dir (recursive).
 
@@ -98,9 +117,14 @@ def list_success_episodes(
     failed demos would teach the policy to fail. Skip files that lack cameras
     or the object numbers, since training needs both. ``clean_only`` also drops
     successes that retried, skipped the open stage, or dragged the object.
+    ``b1_filter`` (with success_only) also drops successes that fail eval/b1_success.py.
+    ``max_speed`` (m/s) keeps only seen-speed demos (GATES §3: train v ≤ 0.2); an
+    episode without ``speed_m_s`` is dropped (cannot prove it is seen). None = no cap.
     """
     pairs: list[tuple[Path, Path]] = []
     rejected: dict[str, int] = {}
+    b1_rejected: dict[str, int] = {}
+    n_fast = 0
     for h5_path in sorted(input_dir.rglob("*.h5")):
         js = h5_path.with_suffix(".json")
         if not js.exists():
@@ -108,6 +132,9 @@ def list_success_episodes(
             continue
         meta = json.loads(js.read_text())
         if success_only and not meta.get("success", False):
+            continue
+        if max_speed is not None and not float(meta.get("speed_m_s", np.inf)) <= float(max_speed) + 1e-9:
+            n_fast += 1
             continue
         # Need cameras for policy.
         with h5py.File(h5_path, "r") as f:
@@ -122,9 +149,19 @@ def list_success_episodes(
                 if why is not None:
                     rejected[why] = rejected.get(why, 0) + 1
                     continue
+            if success_only and b1_filter:
+                why = b1_reject_reason(meta, f)
+                if why is not None:
+                    b1_rejected[why] = b1_rejected.get(why, 0) + 1
+                    logger.info("b1 filter drops %s (%s)", h5_path.name, why)
+                    continue
         pairs.append((h5_path, js))
+    if max_speed is not None:
+        logger.info("speed filter (<= %.3f m/s) dropped %d", max_speed, n_fast)
     if clean_only:
         logger.info("clean filter kept %d, dropped %s", len(pairs), rejected or "none")
+    if success_only and b1_filter:
+        logger.info("b1 filter kept %d, dropped %s", len(pairs), b1_rejected or "none")
     return pairs
 
 
@@ -214,11 +251,16 @@ def convert_episodes(
                 step = float(np.median(np.diff(f["timestamp"][:])))
                 if abs(step * fps - 1.0) > 1e-3:
                     raise ValueError(f"{h5_path.name}: frames are {step:.5f} s apart but fps={fps}")
-            for t in range(T):
+            # L = latch (closed-gripper run that leads to the hold), H = first held row (§4.1 item 3).
+            ev = episode_latch({k: np.asarray(f[k][:]) for k in ("gripper", "holding", "object_pos", "object_vel")})
+            hold_anchor = ev["anchor"].astype(np.float32)
+            v_latch = ev["v_latch"].astype(np.float32)
+            for t in range(T - 1):
+                # Proprio gripper = gripper[t], the last command executed before capture t.
                 state = pack_proprio(f["ee_pos"][t], f["ee_quat"][t], float(f["gripper"][t]))
-                # Action = the pose the expert commanded at this frame.
+                # Label = row t+1's command: planned from row t's obs (row t's own was already run).
                 action = pack_action(
-                    f["action_pos"][t], f["action_quat"][t], float(f["gripper"][t])
+                    f["action_pos"][t + 1], f["action_quat"][t + 1], float(f["gripper"][t + 1])
                 )
                 assert state.shape == (PROPRIO_DIM,)
                 assert action.shape == (ACTION_DIM,)
@@ -228,6 +270,14 @@ def convert_episodes(
                     # Side data, not glued to state yet (see transforms.py).
                     "observation.conditioning": np.asarray(f["conditioning"][t], dtype=np.float32),
                     "observation.oracle_state": np.asarray(f["oracle_state"][t], dtype=np.float32),
+                    "observation.hold_anchor": hold_anchor,
+                    "observation.latch_velocity": v_latch,
+                    "observation.frames_to_latch": np.asarray(
+                        [HOLD_NEVER if ev["L"] is None else ev["L"] - t], dtype=np.float32
+                    ),
+                    "observation.frames_to_hold": np.asarray(
+                        [HOLD_NEVER if ev["H"] is None else ev["H"] - t], dtype=np.float32
+                    ),
                     **(
                         {"observation.pointing": np.asarray(f["point_box"][t], dtype=np.float32)}
                         if include_pointing
@@ -250,7 +300,7 @@ def convert_episodes(
                 )
                 + "\n"
             )
-        logger.info("saved %s frames=%d task=%s", h5_path.name, T, task)
+        logger.info("saved %s frames=%d task=%s", h5_path.name, T - 1, task)
 
     logger.info(
         "done repo=%s root=%s episodes=%d frames=%d",
@@ -278,6 +328,17 @@ def main() -> None:
         help="drop successes that retried, skipped the open stage, or dragged the object on release",
     )
     p.add_argument(
+        "--no-b1-filter",
+        action="store_true",
+        help="keep collect successes that fail eval/b1_success.py (lifted + held 1 s + placed)",
+    )
+    p.add_argument(
+        "--max-speed",
+        type=float,
+        default=0.2,
+        help="keep episodes with speed_m_s <= this (seen speeds, GATES §3); negative = no cap",
+    )
+    p.add_argument(
         "--skip-from-root",
         type=Path,
         default=None,
@@ -293,7 +354,11 @@ def main() -> None:
 
     root = args.root or (Path.home() / ".cache" / "huggingface" / "lerobot" / args.repo_id)
     pairs = list_success_episodes(
-        args.input_dir, success_only=not args.include_failures, clean_only=args.clean_only
+        args.input_dir,
+        success_only=not args.include_failures,
+        clean_only=args.clean_only,
+        b1_filter=not args.no_b1_filter,
+        max_speed=None if args.max_speed < 0 else args.max_speed,
     )
     logger.info("found %d episodes under %s", len(pairs), args.input_dir)
     if args.skip_from_root is not None:

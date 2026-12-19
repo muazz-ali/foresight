@@ -8,9 +8,15 @@ WHAT THIS FILE DOES
 
 WHAT THE POLICY SEES
   Two camera images, the hand state, and a 5-number pack: where the object
-  will be (x, y), grasp height p̂z, and how fast it moves (vx, vy), looked
-  ahead by delta seconds (constant-velocity guess). p̂z uses the same Z latch
-  as collect (sample high, lock below 10 cm).
+  will be (x, y), object-centre height p̂z, and how fast it moves (vx, vy), looked
+  ahead by Δ_est seconds (constant-velocity guess), then Δ_est itself (14-D state,
+  DESIGN_V3 §4.1). p̂z comes from the estimator, never sim GT.
+  Two events, no sim attach flag (policy.relabel.HoldLatch):
+    L = first capture after a closed gripper command: anchor = tracked object, v̂ frozen;
+        pack = (anchor, latched v̂), anchors = anchor, feed-forward = latched v̂.
+        Reopening before H (a miss) unlatches.
+    H = closed ≥ close time and tracked object ≤ 4 cm from the TCP: pack = (anchor, 0),
+        feed-forward = 0, for the rest of the episode.
 
   `--cond-source oracle|filter` picks where those numbers come from.
     oracle = simulator truth (default). This is Gate G1.
@@ -24,7 +30,8 @@ WHAT THE POLICY SEES
     claim-timing switch): last sent command before t_c + Δ_est; measured state
     when Δ_est < h/2. Rel cond is rebuilt from the rolled hand.
   `--delta-est-bias` / `--delta-est-jitter` make Δ_est ≠ applied (Task 16).
-  `--forecast-rel on` decodes actions as offsets from the object forecast.
+  `--forecast-rel on` decodes actions as offsets from the object forecast, re-anchored
+    every frame. `--forecast-rel` / `--velocity-ff` default on for forecast checkpoints.
 
 WHAT SUCCESS LOOKS LIKE (see foresight_plan.md for the real gate text)
   G1 needs two runs of this script on the same checkpoint:
@@ -84,9 +91,6 @@ from interfaces.state import ObjectState  # noqa: E402
 
 # (--trials-per-speed 80) before claiming G1 pass or fail.
 G1_TRIALS = 100
-# Filter arm: finger gap above this with the gripper commanded closed = holding.
-# Fruit holds at 60–67 mm; an empty close or a slip reads under 2 mm.
-HELD_MIN_GAP_M = 0.010
 
 # --force-place is a DEBUG helper, not part of the G1 score. After the policy
 # picks the object, a simple script (not the policy) carries it to the bowl and
@@ -203,18 +207,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--forecast-rel",
         choices=["on", "off"],
-        default="off",
-        help="Decode action XYZ as relative to object forecast p̂ (claim Step 4/5).",
+        default=None,
+        help="Per-frame re-anchor: action XYZ relative to the object forecast at run time. "
+        "Default: on for action_frame=forecast checkpoints, else off.",
     )
     # Sanity checks: change one input the model reads, keep everything else.
     p.add_argument(
         "--velocity-ff",
         choices=["on", "off"],
-        default="off",
-        help="Send v̂_obj (XY, zero once held) as arm velocity feed-forward, like the expert.",
+        default=None,
+        help="Send v̂_obj (XY, zero once held) as arm velocity feed-forward, like the expert. "
+        "Default: on for action_frame=forecast checkpoints, else off.",
     )
     p.add_argument("--blank-cam", choices=["none", "static", "wrist", "both"], default="none",
-                   help="Feed a gray image for this camera (the .mp4 still shows the real view).")
+                   help="Gray frames for this camera everywhere the robot looks: policy, pointing head "
+                   "and (static) the tracker. The .mp4 still shows the real view.")
+    p.add_argument("--blank-cam-policy-only", action="store_true",
+                   help="Old behaviour: blank only the images given to the action policy.")
+    p.add_argument("--target-source", choices=["pointing", "spawn"], default="pointing",
+                   help="Filter arm: what seeds the tracker. pointing = pointing head box on the first "
+                   "static frame (same instruction as the policy). spawn = ORACLE baseline: sim spawn pose.")
+    p.add_argument("--pointing-head", default=None, help="PointingHead .pt (policy/pointing.py)")
+    p.add_argument("--instruction-target", default="target",
+                   help="target, or distractor[:i] = name the i-th still on-table distractor (C7 swap).")
+    p.add_argument("--replay-json", nargs="+", default=None,
+                   help="Mode 2 collect episode jsons to replay exactly (same asset_seed, seed, speed, "
+                   "target); needs -c sim/mode2_cfg.yaml. Overrides --seed/--speeds/--episode-seeds.")
+    p.add_argument("--house-split", default=None,
+                   help="house_split.json: refuse --replay-json episodes not in its test houses.")
     p.add_argument("--language", type=str, default=None,
                    help="Override the task text (default: built from the scene's object/container).")
     p.add_argument("--distractor-usd", default=None,
@@ -228,9 +248,6 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Replace v̂ (m/s) fed to the model; p̂ unchanged.")
     p.add_argument("--gripper-state-override", choices=["none", "open", "closed"], default="none",
                    help="Replace the gripper slot of the state the model reads.")
-    p.add_argument("--held-from-hand", choices=["on", "off"], default="on",
-                   help="Filter arm: while the fingers hold something, the 4 numbers come "
-                   "from the hand (held object rides with it). off = raw filter throughout.")
     # Wrist depth ≈ 1.25 × (hand − object centre height) + 7.8 cm in the demos
     # (σ 0.7 cm); the expert closes at ~8.4 cm. 9.0 cm ≈ hand ≤ 1 cm above centre.
     p.add_argument("--close-gate", choices=["on", "off"], default="off",
@@ -384,23 +401,39 @@ def _hold_slide(scene) -> None:
     scene.step(kinematic_object=True, attach_object=False, freeze_object=False)
 
 
-def warm_filter(scene, est) -> int:
+def _blank_images(imgs: dict, blank: str) -> dict:
+    """Same frames with the blanked camera(s) mid-gray (what a blind robot sees)."""
+    out = dict(imgs)
+    for cam in ("static", "wrist"):
+        if blank in (cam, "both"):
+            out[f"{cam}_cam"] = np.full_like(np.asarray(imgs[f"{cam}_cam"]), 128)
+    return out
+
+
+def warm_filter(scene, est, *, point_fn=None, table_z: float = 0.0, blank: str = "none",
+                log: dict | None = None) -> int:
     """Show the filter a few frames before the policy plans.
 
     The filter's first guess has speed 0. Two frames go in before the planning
     frame, so that first chunk is not off by speed × Δ.
     Returns how many frames were fed before that planning frame.
 
+    ``point_fn(images) -> [u, v, half_w, half_h]`` px seeds the tracker (pointing
+    head); this path never reads sim object state. ``point_fn=None`` = ORACLE
+    baseline: the spawn pose seeds it (``--target-source spawn``).
+    ``blank``: frames given to the pointing head and tracker are blanked too.
     Called once per episode, only when --cond-source filter (G2b).
     """
     from eval.cond_source import FILTER_WARMUP_BEFORE
 
+    log = {} if log is None else log
     seen_before = 0
     # One extra loop turn: the last frame is the planning frame itself.
     for i in range(FILTER_WARMUP_BEFORE + 1):
         _hold_slide(scene)
-        state = scene.get_object_state()
-        rgb = _rgb_frame(scene.get_images()["static_cam"])
+        t_cap = float(scene.last_capture_t0)  # capture clock, not object truth
+        imgs = _blank_images(scene.get_images(), blank)
+        rgb = _rgb_frame(imgs["static_cam"])
         if i == 0:
             cam = scene.cfg.get("static_camera", {})
             want_h, want_w = int(cam["height"]), int(cam["width"])
@@ -409,19 +442,159 @@ def warm_filter(scene, est) -> int:
                     f"static frame is {rgb.shape[:2]}, static_camera config is {want_h}x{want_w}"
                 )
             logging.info("filter warmup static frame %s", tuple(rgb.shape))
-            # Spawn pose stands in for the one-shot detector (estimator.start).
-            if not est.start(rgb, state.position):
+            log["t_point"] = t_cap
+            if point_fn is None:
+                ok = est.start(rgb, scene.get_object_state().position)  # ORACLE seed
+            else:
+                from policy.pointing import snap_to_blob
+
+                box = np.asarray(point_fn(imgs), dtype=np.float64).reshape(4)
+                log["box_px_raw"] = box.tolist()
+                # Token grid is coarse (~11 px off): snap to the nearest object blob (test seed hit 52→61%).
+                box = snap_to_blob(rgb, box)
+                log["box_px"] = box.tolist()
+                ok = est.start_from_box(rgb, box, float(table_z))
+            log["start_ok"] = bool(ok)
+            log["plane_z"] = float(est.plane_z)
+            if not ok:
                 logging.warning(
                     "filter did not find the object on the first frame (seed=%s)",
                     getattr(scene, "_meta", {}).get("seed"),
                 )
-        est.step(rgb, float(state.timestamp))
+        est.step(rgb, t_cap, hand=scene.get_ee_pose())  # proprio TCP: hand-occlusion gate
         if i < FILTER_WARMUP_BEFORE:
             seen_before += 1
     return seen_before
 
 
-def _filter_state_for_frame(est, rgb: np.ndarray, t: float):
+def instruction_for(meta: dict, instruction_target: str, *, seed: int | None) -> tuple[str, str]:
+    """(named object, task text). ``distractor[:i]`` names the i-th still on-table distractor
+    with the collect-time composer (policy.features.default_language), same scene."""
+    from policy.features import default_language
+
+    target = meta.get("category")
+    if instruction_target == "target":
+        named = target
+    elif instruction_target.split(":")[0] == "distractor":
+        i = int(instruction_target.split(":")[1]) if ":" in instruction_target else 0
+        dis = [c for c in meta.get("on_table") or [] if c != target]
+        if i >= len(dis):
+            raise ValueError(f"--instruction-target {instruction_target}: scene has distractors {dis}")
+        named = dis[i]
+    else:
+        raise ValueError(f"--instruction-target must be target or distractor[:i], got {instruction_target!r}")
+    return str(named), default_language(named, meta.get("container_category"), seed=seed)
+
+
+def scene_objects(meta: dict, episode: dict) -> dict[str, np.ndarray]:
+    """name → (T, 3) GT centre track (target moves, Mode 2 distractors are pinned). Logs only."""
+    T = len(episode["object_pos"])
+    objs = {str(meta.get("category")): np.asarray(episode["object_pos"], dtype=np.float64)}
+    for c in meta.get("cubes") or []:
+        if c.get("on_table") and not c.get("is_target"):
+            objs[str(c["category"])] = np.tile(np.asarray(c["pos"], dtype=np.float64), (T, 1))
+    if len(objs) == 1 and meta.get("distractor_pos") is not None:  # phase-0 E3 distractor
+        objs[str(meta.get("distractor_category"))] = np.tile(np.asarray(meta["distractor_pos"], float), (T, 1))
+    return objs
+
+
+def _nearest(objs: dict, k: int, p: np.ndarray, xy_only: bool = False) -> tuple[str | None, float]:
+    sl = slice(0, 2) if xy_only else slice(0, 3)
+    d = {n: float(np.linalg.norm(tr[k, sl] - np.asarray(p)[sl])) for n, tr in objs.items()}
+    if not d:
+        return None, float("nan")
+    n = min(d, key=d.get)
+    return n, d[n]
+
+
+def _pointing_diag(scene, meta: dict, est, point_log: dict) -> dict:
+    """LOG ONLY (GT, after the seed is chosen; never fed back): which object the seed box is
+    nearest / inside, and the plane_z error. Target at the pointing frame = init + v·t (coast)."""
+    t = float(point_log.get("t_point", 0.0))
+    target = str(meta.get("category"))
+    pos = {target: np.asarray(meta.get("init_pos", np.full(3, np.nan)), float)
+           + np.asarray(meta.get("init_vel", np.zeros(3)), float) * t}
+    for c in meta.get("cubes") or []:
+        if c.get("on_table") and not c.get("is_target"):
+            pos[str(c["category"])] = np.asarray(c["pos"], float)
+    pz, ref = point_log.get("plane_z"), pos.get(str(meta.get("named_object")), pos[target])
+    out = {"plane_z_err_m": float(pz - ref[2]) if pz is not None and np.all(np.isfinite(ref)) else None}
+    box = point_log.get("box_px")
+    if box is None:
+        return out
+    sizes = getattr(scene, "_mode2_size", {}) or {}
+    uv = np.asarray(box[:2], float)
+    gt_box = {n: est.camera.project_box(p, sizes[n]) for n, p in pos.items() if n in sizes}
+    d_px = {n: float(np.linalg.norm(est.camera.project(p) - uv)) for n, p in pos.items()}
+    nearest = min(d_px, key=d_px.get) if d_px else None
+    inside = [n for n, b in gt_box.items() if abs(uv[0] - b[0]) <= b[2] and abs(uv[1] - b[1]) <= b[3]]
+    out.update(nearest=nearest, nearest_px=d_px.get(nearest), inside=inside,
+               named=meta.get("named_object"),
+               pick_correct=nearest == meta.get("named_object"),
+               centre_err_px=d_px.get(str(meta.get("named_object"))))
+    return out
+
+
+def went_to(episode: dict, meta: dict, radius_m: float = 0.05) -> dict:
+    """Which object the hand went for (C7 swap scoring, GT logs only).
+
+    went_to = nearest object to the TCP at the first closed command if within
+    ``radius_m`` (the attach radius), else "none". held = the object that was ever
+    held (only the target can be: Mode 2 pins distractors every substep).
+    """
+    objs = scene_objects(meta, episode)
+    grip = np.asarray(episode["gripper"], dtype=np.float64)
+    closed = np.where(grip < 0.5)[0]
+    out = {"went_to": "none", "first_close_frame": None, "nearest_at_close": None,
+           "nearest_dist_m": None, "held": None}
+    if np.asarray(episode.get("holding", [0])).max() > 0.5:
+        out["held"] = str(meta.get("category"))
+    if closed.size:
+        k = int(closed[0])
+        n, d = _nearest(objs, k, np.asarray(episode["ee_pos"])[k])
+        out.update(first_close_frame=k, nearest_at_close=n, nearest_dist_m=d,
+                   went_to=n if d <= radius_m else "none")
+    return out
+
+
+def tracker_on(episode: dict, meta: dict) -> dict:
+    """Nearest object (XY) to the estimator position at the first frame and the first close."""
+    objs = scene_objects(meta, episode)
+    est = np.asarray(episode.get("est_pos", np.zeros((0, 3))), dtype=np.float64)
+    out = {}
+    grip = np.asarray(episode["gripper"], dtype=np.float64)
+    closed = np.where(grip < 0.5)[0]
+    for name, k in (("start", 0), ("close", int(closed[0]) if closed.size else None)):
+        if k is None or k >= len(est) or not np.all(np.isfinite(est[k])):
+            out[name], out[f"{name}_dist_m"] = None, None
+            continue
+        out[name], out[f"{name}_dist_m"] = _nearest(objs, k, est[k], xy_only=True)
+    return out
+
+
+def policy_b1(episode: dict, meta: dict) -> tuple[bool, str | None]:
+    """eval/b1_success on a policy rollout: stages rebuilt from logs (judge, GT allowed).
+
+    CLOSE = closed command before the hold settles; LIFT starts one gripper close time
+    after the first held frame (the expert lifts after its close dwell).
+    """
+    from eval.b1_success import b1_success
+    from sim.state_machine import STAGE_CLOSE, STAGE_LIFT
+
+    grip = np.asarray(episode["gripper"], dtype=np.float64)
+    hold = np.asarray(episode.get("holding", np.zeros_like(grip))) > 0.5
+    dt = float(meta.get("dt", 1.0 / 30.0))
+    stage = np.zeros(len(grip), dtype=np.int64)
+    i0 = len(grip)
+    if hold.any():
+        close_s = float((meta.get("overlays") or {}).get("gripper_close_time_s", 0.0))
+        i0 = min(int(np.argmax(hold)) + int(np.ceil(close_s / dt)), len(grip))
+    stage[:i0][grip[:i0] < 0.5] = STAGE_CLOSE
+    stage[i0:] = STAGE_LIFT
+    return b1_success(dict(episode, stage=stage), meta, z_table=float(meta.get("table_z", 0.0)), dt=dt)
+
+
+def _filter_state_for_frame(est, rgb: np.ndarray, t: float, hand=None):
     """Update the filter on this frame once. Same time ⇒ already warmed.
 
     The last warmup frame was already fed in warm_filter. If we fed it again
@@ -429,7 +602,46 @@ def _filter_state_for_frame(est, rgb: np.ndarray, t: float):
     t = float(t)
     if est.kf.started and abs(float(est.kf.t) - t) <= 1e-8:
         return est.kf.state(est.plane_z)
-    return est.step(rgb, t)
+    return est.step(rgb, t, hand=hand)
+
+
+# DESIGN_V3 §4.1.7 two-event latch (L: closing → anchor + v̂ frozen; H: hold confirmed).
+# One copy, shared with convert/training: policy/relabel.py.
+from policy.relabel import HOLD_MAX_DIST_M, HoldLatch  # noqa: E402,F401
+
+
+def runtime_anchor(state: ObjectState, t_run: float, hold_anchor: np.ndarray | None = None) -> np.ndarray:
+    """Anchor a_k for a slot running at ``t_run`` (DESIGN_V3 §4.1.6–7).
+
+    Free: p̂(t) + v̂·(t_run − t) in XY, z = estimate z (object centre, no vz). Held: hold anchor.
+    Same rule as the training labels (policy.relabel.anchors_for_chunk), lead in seconds.
+    """
+    from policy.features import HOLD_NEVER
+    from policy.relabel import anchors_for_chunk
+
+    if hold_anchor is not None:
+        return np.asarray(hold_anchor, dtype=np.float64).reshape(3).copy()
+    lead = max(float(t_run) - float(state.timestamp), 0.0)
+    return anchors_for_chunk(state.position, state.velocity, np.full(3, np.nan), HOLD_NEVER,
+                             np.array([lead]), dt=1.0)[0]
+
+
+def policy_state_dim(policy) -> int:
+    """observation.state width the checkpoint was trained on (14 = with Δ_est, 13 = legacy)."""
+    from policy.features import STATE_DIM
+
+    feat = (getattr(policy.config, "input_features", None) or {}).get("observation.state")
+    return int(feat.shape[0]) if feat is not None else STATE_DIM
+
+
+def resolve_frame_defaults(args, frames: dict) -> None:
+    """Forecast checkpoints default --forecast-rel / --velocity-ff on; explicit flags win."""
+    on = frames.get("action_frame") == "forecast"
+    for key in ("forecast_rel", "velocity_ff"):
+        if getattr(args, key, None) is None:
+            setattr(args, key, "on" if on else "off")
+    logging.info("resolved: action_frame=%s forecast_rel=%s velocity_ff=%s",
+                 frames.get("action_frame"), args.forecast_rel, args.velocity_ff)
 
 
 def build_obs_batch(
@@ -446,23 +658,28 @@ def build_obs_batch(
     frames: dict | None = None,
     cond_shift: np.ndarray | None = None,
     sanity: dict | None = None,
+    delta_est_slot: float | None = None,
+    hold_anchor: np.ndarray | None = None,
+    latch_velocity: np.ndarray | None = None,
 ) -> tuple[dict, dict]:
     """One SmolVLA observation dict + the packs we logged.
 
     Aux keys: cond, truth, filter, valid.
 
     Called every sim step from run_episode_policy. "observation.state" is
-    the hand state followed by the 4-number pack (cond). That is the same
-    layout training used, so the net reads the numbers from the same slots.
-    cond is what the net sees (truth, filter, or zeros). truth is the sim
-    answer, kept beside it for logs.
+    [8 proprio | 5 cond | Δ_est] (DESIGN_V3 §4.1.4); legacy 13-D checkpoints get
+    no Δ_est slot (``delta_est_slot=None``). cond is what the net sees (truth,
+    filter, or zeros); free: p̂ + v̂·Δ_est (XY), p̂z = estimate z, v̂ XY; latched
+    (``hold_anchor`` set): (anchor, ``latch_velocity`` — None after H = 0).
+    truth is the sim answer, for logs.
     """
     from eval.cond_source import choose_pack
     from policy.convert_h5 import pack_proprio
 
     imgs = scene.get_images() if images is None else images
     ee_pos, ee_quat = scene.get_ee_pose()
-    # Same channel as collect/convert: commanded open∈{0,1}, not raw finger width.
+    # Same channel as collect/convert: commanded open∈{0,1}, not raw finger width,
+    # i.e. the last command executed before this capture (§4.1.1).
     grip_cmd = float(scene.get_gripper_open())
     sanity = sanity or {}
     grip_seen = {"open": 1.0, "closed": 0.0}.get(sanity.get("gripper_state", "none"), grip_cmd)
@@ -472,11 +689,11 @@ def build_obs_batch(
         ee_seen = ee_seen + np.r_[np.asarray(sanity["hand_shift"], dtype=np.float64).reshape(2), 0.0]
     state = pack_proprio(ee_seen, ee_quat, grip_seen)
     obj = scene.get_object_state() if oracle_state is None else oracle_state
-    # choose_pack decides the 4 numbers: sim truth (oracle), camera filter,
+    # choose_pack decides the 5 numbers: sim truth (oracle), camera filter,
     # or all zeros (--zero-conditioning). The images and hand state do not change
-    # in the zero path; only these 4 numbers are wiped.
-    # Claim 5-D: p̂z from latched grasp height; pack lead = Δ_est (reported), never true Δ.
-    p_hat_z = sanity.get("p_hat_z")
+    # in the zero path; only these numbers are wiped.
+    # p̂z = the source's own centre z (filter: estimator plane, vz = 0), never a GT latch.
+    # Pack lead = Δ_est (reported), never true Δ.
     pack_delta = sanity.get("_pack_delta")
     if pack_delta is None:
         pack_delta = delta
@@ -486,8 +703,14 @@ def build_obs_batch(
         filter_state=filter_state,
         delta=float(pack_delta),
         zero=zero_conditioning,
-        p_hat_z=p_hat_z,
     )
+    if cond_source == "filter":
+        # No-GT contract: the filter arm's pack is the estimator's (or zeros), never the truth pack.
+        assert aux["cond"] is not aux["truth"] and np.array_equal(aux["cond"], aux["filter"]), \
+            "filter arm pack must come from the estimator"
+    if hold_anchor is not None and not zero_conditioning:
+        v_l = np.zeros(2) if latch_velocity is None else np.asarray(latch_velocity, dtype=np.float64).reshape(2)
+        aux["cond"] = np.r_[np.asarray(hold_anchor, dtype=np.float64).reshape(3), v_l]
     if sanity.get("cond_donor") is not None and not zero_conditioning:
         # E1 counterfactual (in-distribution): the pack of a real, different episode
         # at the same speed, replayed frame by frame. The scene, images and hand are unchanged.
@@ -508,21 +731,29 @@ def build_obs_batch(
     # Zero-out hides the numbers in the model's own frame (all zeros fed).
     model_cond = aux["cond"] if zero_conditioning else cond_to_model(aux["cond"], ee_pos, cond_frame)
     aux["cond_model"] = np.asarray(model_cond, dtype=np.float32)
-    state = np.concatenate([state, aux["cond_model"]], axis=0).astype(np.float32)
+    # Δ_est is timing, not object info: fed even under --zero-conditioning.
+    tail = [] if delta_est_slot is None else [np.float32(delta_est_slot)]
+    state = np.concatenate([state, aux["cond_model"], tail], axis=0).astype(np.float32)
 
-    # Add a batch dimension of 1. The task text ends with a newline, as in training.
+    batch = image_task_batch(imgs, language, device, sanity.get("blank_cam", "none"))
+    batch["observation.state"] = torch.as_tensor(state, device=device).unsqueeze(0)
+    return batch, aux
+
+
+def image_task_batch(imgs: dict, language: str, device: str, blank: str = "none") -> dict:
+    """Images + task of one SmolVLA batch (batch dim 1); shared by the policy and pointing head.
+
+    The task text ends with a newline, as in training. Blanked cams are mid-gray."""
     batch = {
-        "observation.state": torch.as_tensor(state, device=device).unsqueeze(0),
         "observation.images.static_cam": _as_chw_float(imgs["static_cam"]).unsqueeze(0).to(device),
         "observation.images.wrist_cam": _as_chw_float(imgs["wrist_cam"]).unsqueeze(0).to(device),
         "task": [language if language.endswith("\n") else language + "\n"],
     }
-    blank = sanity.get("blank_cam", "none")
     for cam in ("static", "wrist"):
         if blank in (cam, "both"):
             key = f"observation.images.{cam}_cam"
             batch[key] = torch.full_like(batch[key], 0.5)  # mid-gray, same shape
-    return batch, aux
+    return batch
 
 
 def action_to_ee(action: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
@@ -601,34 +832,55 @@ def run_episode_policy(
     inject_latency_s: float = 0.0,
     close_time: tuple[float, str] | None = None,
     cond_shift: np.ndarray | None = None,
-    held_from_hand: bool = True,
     close_gate: dict | None = None,
     sanity: dict | None = None,
     ps_close: dict | None = None,
     velocity_ff: bool = False,
+    target_source: str = "pointing",
+    pointing_head=None,
+    instruction_target: str = "target",
+    replay: dict | None = None,
 ) -> tuple[dict, dict]:
     """Closed-loop policy rollout. Logs the same arrays as expert collect.
+
+    Filter arm: ``target_source`` pointing = the pointing head's box seeds the tracker
+    (no sim truth); spawn = ORACLE seed. ``replay`` = a Mode 2 collect json (exact scene).
 
     Called once per trial by eval_speed_bin. Returns (episode arrays, meta).
     The policy supplies an action every step (often from its queued chunk).
     This function only adds the
     "glue" rules around it (see the attach comments in the loop).
     """
-    from policy.features import default_language
-
     # Zero-out is an oracle-only check. Mixing it with the filter would mean
     # nothing, so stop early.
     if zero_conditioning and cond_source == "filter":
         raise ValueError("Pass only one of --zero-conditioning / --cond-source filter")
 
+    if replay is not None:
+        scene._mode2_force_target = str(replay["category"])  # collect used --force-target
     # Same seed + same speed = same start. That makes runs repeatable.
     meta = scene.reset_episode(seed=seed, speed=speed)
+    if replay is not None:
+        err = float(np.max(np.abs(np.asarray(meta["init_pos"]) - np.asarray(replay["init_pos"]))))
+        if err > 1e-4 or list(meta.get("on_table") or []) != list(replay.get("on_table") or []):
+            raise RuntimeError(f"replay mismatch seed={seed}: init_pos err {err:.2e} m, "
+                               f"on_table {meta.get('on_table')} vs {replay.get('on_table')}")
+        meta["replay_json"] = replay.get("_path")
     # Same seed = same policy noise too (SmolVLA samples noise every replan).
     seed_episode(seed)
     meta["policy_seed"] = int(seed)
     sanity = dict(sanity or {})
-    language = default_language(meta.get("category"), meta.get("container_category"))
+    lang_seed = int(seed) if replay is not None else None  # replay: collect wording (seed=episode seed)
+    _, language = instruction_for(meta, "target", seed=lang_seed)
     meta["language_scene"] = language
+    if replay is not None and language != replay.get("language"):
+        logging.warning("replay language differs from collect: %r vs %r", language, replay.get("language"))
+    named, swapped = instruction_for(meta, instruction_target, seed=lang_seed)
+    meta["instruction_target"], meta["named_object"] = instruction_target, named
+    if instruction_target != "target":
+        if sanity.get("language"):
+            raise ValueError("--language and --instruction-target distractor do not mix")
+        language = swapped
     if sanity.get("language"):
         language = str(sanity["language"])  # sanity check: model reads this text instead
     meta["language"] = language
@@ -685,7 +937,6 @@ def run_episode_policy(
     reflex_engaged = False  # the current reflex close was already handled
     reflex_close_t_list: list = []  # earlier reflex closes that slipped
     n_hold_steps = 0  # buffer on: steps with no due action (held the last one)
-    ee_prev = None  # (hand xyz, time) last frame: hand velocity while holding
     # Close gate state: first close only (a later re-close is the policy's own).
     gate_done, gate_wait, gate_hold, gate_log = False, 0, None, []
     # P_s close rule state (Stage 1). First close only; after a rule close the
@@ -707,15 +958,43 @@ def run_episode_policy(
         meta["ps_geometry"] = {"radius_m": r_obj, "half_straight_m": hc_obj, "open_half_m": open_half,
                                "approx_sphere": approx}
     ps_done, ps_wait, ps_hold, ps_owns_grip, ps_prev, ps_log = False, 0, None, False, None, []
-    n_hand_frames = 0  # filter arm: frames whose numbers came from the held hand
 
     # Only the filter arm (G2b) needs a camera tracker + Kalman filter.
     est = None
+    blank = str(sanity.get("blank_cam", "none") or "none")
+    # Whole robot blind unless --blank-cam-policy-only: tracker + pointing get gray frames too.
+    robot_blank = "none" if sanity.get("blank_cam_policy_only") else blank
+    meta["robot_blank_cam"] = robot_blank
+    meta["target_source"] = target_source if cond_source == "filter" else None
+    if cond_source == "filter" and ps_close is not None and ps_close.get("source") == "truth":
+        raise ValueError("filter arm: --ps-source truth would feed sim truth to the gripper; use filter")
     if cond_source == "filter":
         from perception.estimator import StaticCamEstimator
 
         est = StaticCamEstimator.from_cfg(scene.cfg)
-        meta["filter_warmup_frames"] = warm_filter(scene, est)
+        point_fn = None
+        if target_source == "pointing":
+            if pointing_head is None:
+                raise ValueError("--target-source pointing needs --pointing-head")
+            from policy.pointing import predict_box
+
+            n_state = policy_state_dim(policy)
+
+            def point_fn(imgs):
+                # Same instruction + blanking as the policy; state token is masked from image/lang rows.
+                b = image_task_batch(imgs, language, device, robot_blank)
+                b["observation.state"] = torch.zeros((1, n_state), device=device)
+                dev_type = torch.device(device).type
+                with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=dev_type == "cuda"):
+                    return predict_box(policy, pointing_head, b)[0].float().cpu().numpy()
+        elif target_source != "spawn":
+            raise ValueError(f"target_source must be pointing or spawn, got {target_source!r}")
+        point_log: dict = {}
+        table_z = float(meta.get("table_z", getattr(scene, "_table_z", 0.0)))  # calibrated constant
+        meta["filter_warmup_frames"] = warm_filter(scene, est, point_fn=point_fn, table_z=table_z,
+                                                   blank=robot_blank, log=point_log)
+        meta["pointing"] = dict(point_log, **_pointing_diag(scene, meta, est, point_log))
+        logging.info("target seed (%s): %s", target_source, meta["pointing"])
 
     # One list per thing we record, one entry per sim step. Same names as the
     # expert collect files so the same tools can read both.
@@ -755,11 +1034,26 @@ def run_episode_policy(
             "action buffer: chunk_size %d < latency %d + replan %d steps; the buffer runs dry "
             "between plans, so the policy replans more often (or holds if latency >= chunk)",
             int(policy.config.chunk_size), lat_steps, n_exec)
-    # Run-time anchoring: --forecast-rel on, or a checkpoint trained in the forecast frame.
-    anchor_rel = bool(sanity.get("forecast_rel")) or frames.get("action_frame") == "forecast"
+    # Per-frame re-anchor (--forecast-rel on; default on for forecast checkpoints).
+    # Forecast checkpoint with --forecast-rel off: anchors fixed at plan time (no re-anchor).
+    anchor_rel = bool(sanity.get("forecast_rel"))
+    forecast_ckpt = frames.get("action_frame") == "forecast"
     meta["anchor_at_run"] = anchor_rel
+    # 14-D state = [8 proprio | 5 cond | Δ_est]; legacy 13-D checkpoints have no Δ_est slot.
+    from policy.features import STATE_DIM
+
+    state_dim = policy_state_dim(policy)
+    if state_dim not in (STATE_DIM, STATE_DIM - 1):
+        raise ValueError(f"checkpoint observation.state is {state_dim}-D, want {STATE_DIM} (or legacy 13)")
+    with_delta_slot = state_dim == STATE_DIM
+    meta["state_dim"] = state_dim
+    hold = HoldLatch(float(close_time[0]))
+    last_est = None  # newest object estimate the policy path may use (never sim truth in the filter arm)
+    n_est_invalid = 0  # frames with no / stale estimate
     meta["velocity_ff"] = bool(velocity_ff)
     log["v_ff"] = []
+    log["delta_est"], log["hold_latched"], log["hold_confirmed"], log["est_valid"] = [], [], [], []
+    log["est_pos"] = []  # estimator position (NaN = none yet): which object the tracker is on
     log["d_k"], log["anchor"] = [], []  # anchored slots only (NaN on held slots)
     plan: deque = deque()  # buffer off: actions in play order
     steps_since_plan = n_exec  # buffer on: replan on the first step, then every n_exec steps
@@ -785,18 +1079,15 @@ def run_episode_policy(
     init_pose = np.asarray(scene.cfg["robot"]["init_pose"], dtype=np.float64).reshape(7)
     home_xyz, down_quat = init_pose[:3].copy(), init_pose[3:].copy()
 
-    # Claim Z: same collect/lock latch as the expert (p̂z).
-    from interfaces.grasp_height import ZLatch, z_top_from_gt_center
-
-    z_latch = ZLatch.from_cfg(scene.cfg if isinstance(scene.cfg, dict) else {})
-    z_latch.z_table = float(getattr(scene, "_table_z", 0.0))
-    z_latch.reset()
     claim_delay = None
     if bool(sanity.get("claim_timing")):
         from control import DelayInjection
 
         claim_delay = DelayInjection.from_cfg(scene.cfg, seed=int(seed))
         claim_delay.set_eval_delta(float(sanity.get("claim_eval_delta_s", 0.0)))
+    elif with_delta_slot:
+        logging.warning("14-D checkpoint without --claim-timing: Δ_est slot = look-ahead %.3f s "
+                        "(training drew 0–0.2 s)", float(delta))
     # Arm targets actually sent (time, 8-D). Proprio rolls forward from these
     # when the checkpoint was trained with label_shift (foresight_policy.json).
     label_shift = bool(frames.get("label_shift", False))
@@ -824,12 +1115,6 @@ def run_episode_policy(
     #   6. log everything
     for t in range(n_steps):
         sanity["_step"] = t
-        # Refresh latched p̂z from GT top (wrist depth fuse can be added later).
-        ee_z_now = float(scene.get_ee_pose()[0][2])
-        obj_now = scene.get_object_state().position
-        half = max(0.03, float(obj_now[2]) - z_latch.z_table)
-        z_top = z_top_from_gt_center(float(obj_now[2]), half_height_m=half)
-        sanity["p_hat_z"] = z_latch.update(z_top=z_top, ee_z=ee_z_now)
         # Capture time for this frame's images / object / pack (one t_c).
         t_c = float(
             getattr(scene, "last_capture_t0", scene.get_object_state().timestamp)
@@ -864,28 +1149,23 @@ def run_episode_policy(
         # its guess. Oracle and zero arms skip this (filt_state stays None).
         filt_state = None
         if est is not None:
+            # shortcut: HSV+Kalman estimator; the learned fast tracker (TASKS 13) plugs in here,
+            # returning the same ObjectState (position, velocity, covariance, timestamp, valid).
             filt_state = _filter_state_for_frame(
                 est,
-                _rgb_frame(imgs["static_cam"]),
-                float(oracle_now.timestamp),
+                _rgb_frame(_blank_images(imgs, robot_blank)["static_cam"]),
+                t_c,  # capture clock (same value as the sim stamp), not object truth
+                hand=scene.get_ee_pose(),  # robot proprio (TCP pos, quat wxyz), never object truth
             )
-            # Held object rides with the hand: the camera cannot see it inside
-            # the fingers, and once lifted it is off the table plane the filter
-            # assumes. Fingers stopped apart = something is held (real arm: same
-            # width reading). The filter keeps running underneath for a slip.
-            ee_now = np.asarray(scene.get_ee_pose()[0], dtype=np.float64)
-            t_now = float(oracle_now.timestamp)
-            if (
-                held_from_hand
-                and float(scene.get_gripper_open()) < 0.5
-                and scene.get_finger_gap_m() > HELD_MIN_GAP_M
-                and ee_prev is not None
-                and t_now > ee_prev[1]
-            ):
-                v = (ee_now - ee_prev[0]) / (t_now - ee_prev[1])
-                filt_state = ObjectState(ee_now, v, np.full(6, 1e-6), t_now, True)
-                n_hand_frames += 1
-            ee_prev = (ee_now, t_now)
+        # Policy-path estimate: filter arm never falls back to sim truth (oracle arm = explicit G1 truth).
+        est_now = filt_state if est is not None else oracle_now
+        if est_now is None or not bool(est_now.valid):
+            n_est_invalid += 1
+        if est_now is not None:
+            last_est = est_now
+        # Latch / hold events at capture (§4.1.7), from the tracked object only.
+        hold.update(t_c, None if last_est is None else runtime_anchor(last_est, t_c),
+                    None if last_est is None else last_est.velocity, scene.get_ee_pose()[0])
         batch, aux = build_obs_batch(
             scene,
             delta=delta,
@@ -899,7 +1179,12 @@ def run_episode_policy(
             frames=frames,
             cond_shift=cond_shift,
             sanity=sanity,
+            delta_est_slot=float(sanity["_pack_delta"] if sanity["_pack_delta"] is not None else delta)
+            if with_delta_slot else None,
+            hold_anchor=hold.anchor,
+            latch_velocity=None if hold.held else hold.v_latch,
         )
+        aux["est"], aux["hold_anchor"] = last_est, hold.anchor  # plan-time anchors (re-anchor off)
         # Latency: the policy plans from the observation lat_steps ago
         # (clamped to the first frame at episode start). L=0: this frame.
         # Keep t_c / Δ_est / applied with the batch so a delayed plan still
@@ -931,9 +1216,8 @@ def run_episode_policy(
                         aux_used["cond"], rolled[:3], "rel"
                     ).astype(np.float32)
                     st = batch_used["observation.state"].clone()
-                    n_cond = int(st.shape[-1]) - 8
-                    st[0, 8:] = torch.as_tensor(
-                        model_cond[:n_cond], dtype=st.dtype, device=st.device
+                    st[0, 8 : 8 + model_cond.shape[0]] = torch.as_tensor(
+                        model_cond, dtype=st.dtype, device=st.device
                     )
                     batch_used["observation.state"] = st
             # Seeded flow-matching noise (else LeRobot draws torch.normal unseeded).
@@ -950,8 +1234,17 @@ def run_episode_policy(
             ee_plan = batch_used["observation.state"][0, 0:3].detach().cpu().numpy()
             # Forecast frame: keep d_k relative; add the object anchor when the slot RUNS
             # (newest state), so token, labels and decode share one reference.
-            chunk_frame = "abs" if anchor_rel else frames.get("action_frame", "abs")
-            chunk = action_from_model(chunk, ee_plan, chunk_frame)
+            if not anchor_rel and forecast_ckpt:
+                # Re-anchor off: anchors fixed at plan time, slot k at t_obs + Δ_est + k·h (§4.1.6).
+                est_obs = aux_used["est"] if aux_used["est"] is not None else last_est
+                if est_obs is None:
+                    raise RuntimeError("forecast checkpoint: no object estimate to anchor the plan")
+                fc = np.stack([runtime_anchor(est_obs, float(t_obs) + float(d_est) + k * dt,
+                                              aux_used["hold_anchor"]) for k in range(chunk.shape[0])])
+                chunk = action_from_model(chunk, ee_plan, "forecast", forecasts=fc)
+            else:
+                chunk_frame = "abs" if anchor_rel else frames.get("action_frame", "abs")
+                chunk = action_from_model(chunk, ee_plan, chunk_frame)
             if action_buf is not None:
                 # Buffer clock: treat the plan's obs as lat_steps old (can be <0 at
                 # episode start) so already-past slots drop. Claim pack/proprio still
@@ -961,7 +1254,7 @@ def run_episode_policy(
                 # which slot is due now (the buffer absorbs Δ − Δ_est).
                 from control import plan_slot0_time
 
-                t_slot0 = plan_slot0_time(t_obs_buf, d_est, anchor_rel)
+                t_slot0 = plan_slot0_time(t_obs_buf, d_est, anchor_rel or forecast_ckpt)
                 action_buf.push_chunk(
                     chunk, t0=t_slot0, dt=dt, now=now_k - 1e-6, obs_t=float(t_obs_buf)
                 )
@@ -977,19 +1270,22 @@ def run_episode_policy(
                 act_np = last_act
         else:
             act_np = plan.popleft()
-        now_t = float(oracle_now.timestamp)
-        if anchor_rel and act_np is not last_act:
-            # d_k + where the object is when this slot runs (newest state, latched Z).
-            from interfaces.forecast import anchor_at
-
-            ref_anchor = filt_state if filt_state is not None else oracle_now
+        now_t = t_c
+        # Overlays and v̂ FF read the same estimate as the policy (None = none yet).
+        ref_state = last_est
+        if anchor_rel and act_np is not last_act and (ref_state is not None or hold.latched):
+            # d_k + anchor for the moment this slot runs: newest estimate, or the hold anchor.
             act_np = np.asarray(act_np, dtype=np.float64).reshape(-1).copy()
-            anchor_k = anchor_at(ref_anchor, now_t, p_hat_z=sanity.get("p_hat_z"))
+            anchor_k = runtime_anchor(ref_state, now_t, hold.anchor)
             log["d_k"].append(act_np[0:3].copy())
             log["anchor"].append(anchor_k.copy())
             act_np[0:3] += anchor_k
         elif anchor_rel:
-            # Held slot: no new d_k, the old anchored target stays.
+            # Held slot, or no estimate yet: no new d_k, the last sent target stays.
+            if act_np is not last_act:
+                ee0, q0 = scene.get_ee_pose()
+                act_np = last_act if last_act is not None else np.concatenate(
+                    [ee0, q0, [float(scene.get_gripper_open())]])
             log["d_k"].append(np.full(3, np.nan))
             log["anchor"].append(np.full(3, np.nan))
         last_act = np.asarray(act_np, dtype=np.float64).reshape(-1)
@@ -1008,8 +1304,9 @@ def run_episode_policy(
         # the first close: wrist depth (height above the object) and the tracked
         # object XY (filter arm: the filter, never sim truth). While waiting, hold
         # the pre-close target and carry it along with the object. Times out.
-        if close_gate is not None and not gate_done and want_close and float(scene.get_gripper_open()) > 0.5:
-            src = filt_state if filt_state is not None else obj
+        if (close_gate is not None and not gate_done and want_close and ref_state is not None
+                and float(scene.get_gripper_open()) > 0.5):
+            src = ref_state
             p_now = src.position + src.velocity * max(now_t - float(src.timestamp), 0.0)
             if gate_hold is None:
                 gate_hold = (np.asarray(pos, dtype=np.float64).reshape(3).copy(), p_now.copy())
@@ -1077,8 +1374,7 @@ def run_episode_policy(
 
         # Reflex (control rate): steer XY at the meeting point, close on time-to-arrival.
         # Uses the filter state when there is one, else sim truth. A close stays latched.
-        ref_state = filt_state if filt_state is not None else obj
-        reflex_live = reflex is not None and not attached and not placed
+        reflex_live = reflex is not None and ref_state is not None and not attached and not placed
         if reflex_live:
             rout = reflex.step(ref_state, ee, max(now_t, float(ref_state.timestamp)))
             if rout.active:
@@ -1268,10 +1564,11 @@ def run_episode_policy(
         if velocity_ff:
             from interfaces.forecast import object_velocity_ff
 
-            holding_ff = bool(attached or gripping or placed or float(scene.get_gripper_open()) < 0.5)
-            v_ff = object_velocity_ff(ref_state, holding=holding_ff)
+            # Live v̂ while free, latched v̂ from L, zero from H (§3.8, §4.1.7), like the expert.
+            v_ff = hold.ff_velocity(object_velocity_ff(ref_state, holding=False))
         log["v_ff"].append(np.zeros(3) if v_ff is None else np.asarray(v_ff))
         scene.set_ee_target(pos, quat, grip, vel_w=v_ff)
+        hold.sent(now_t, grip)
         # Book the command we actually sent (claim proprio rolls from this log).
         sent_t.append(float(now_t))
         sent_a.append(
@@ -1333,6 +1630,11 @@ def run_episode_policy(
         log["policy_replan"].append(1 if will_replan else 0)
         log["finger_gap"].append(scene.get_finger_gap_m())
         log["p_s"].append(ps_now)
+        log["delta_est"].append(float(delta_est))
+        log["hold_latched"].append(float(hold.latched))
+        log["hold_confirmed"].append(float(hold.held))
+        log["est_valid"].append(float(est_now is not None and bool(est_now.valid)))
+        log["est_pos"].append(np.full(3, np.nan) if est_now is None else np.asarray(est_now.position, float).copy())
         # Log the exact 4 numbers the net saw (so a zero run shows all zeros).
         if cond is not None:
             log["conditioning"].append(np.asarray(cond, dtype=np.float64).copy())
@@ -1382,8 +1684,12 @@ def run_episode_policy(
     meta["reflex_close_t"] = reflex_close_t
     meta["reflex_close_t_slipped"] = reflex_close_t_list
     meta["n_hold_steps"] = int(n_hold_steps)
-    meta["held_from_hand"] = bool(held_from_hand) if est is not None else None
-    meta["n_hand_frames"] = int(n_hand_frames)
+    meta["hold_latch_t"] = hold.t_latch
+    meta["hold_confirm_t"] = hold.t_hold
+    meta["hold_anchor"] = None if hold.anchor is None else hold.anchor.tolist()
+    meta["n_est_invalid"] = int(n_est_invalid)
+    meta["went_to"] = went_to(episode, meta)
+    meta["tracker_on"] = tracker_on(episode, meta)
     meta["close_gate"] = close_gate
     meta["close_gate_log"] = gate_log
     meta["ps_close"] = ps_close
@@ -1619,12 +1925,16 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
                 reflex_on=getattr(args, "reflex", "off") == "on",
                 action_buffer_on=getattr(args, "action_buffer", "off") == "on",
                 velocity_ff=getattr(args, "velocity_ff", "off") == "on",
+                target_source=str(getattr(args, "target_source", "pointing")),
+                pointing_head=getattr(args, "_pointing_head", None),
+                instruction_target=str(getattr(args, "instruction_target", "target")),
+                replay=(getattr(args, "_replay", None) or {}).get(int(seed)),
                 inject_latency_s=float(getattr(args, "inject_latency_s", 0.0)),
                 close_time=getattr(args, "_close_time", None),
                 cond_shift=getattr(args, "cond_shift_m", None),
-                held_from_hand=getattr(args, "held_from_hand", "on") == "on",
                 sanity={
                     "blank_cam": getattr(args, "blank_cam", "none"),
+                    "blank_cam_policy_only": bool(getattr(args, "blank_cam_policy_only", False)),
                     "language": getattr(args, "language", None),
                     "cond_vel": getattr(args, "cond_vel_override", None),
                     "gripper_state": getattr(args, "gripper_state_override", "none"),
@@ -1659,6 +1969,7 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
                 ),
             )
             ok = episode_success_policy(episode, carry_pose=np.asarray(meta.get("carry_pose")))
+            meta["b1_success"], meta["b1_failure"] = policy_b1(episode, meta)
         except Exception as ex:
             logging.exception("eval episode failed: %s", ex)
             episode = {}
@@ -1726,7 +2037,20 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
             # Asset identity (fixed per process; proves multi-worker diversity).
             "frames": meta.get("frames"),
             "cond_shift_m": meta.get("cond_shift_m"),
-            "held_from_hand": meta.get("held_from_hand"),
+            "hold_latch_t": meta.get("hold_latch_t"),
+            "hold_confirm_t": meta.get("hold_confirm_t"),
+            "n_est_invalid": meta.get("n_est_invalid"),
+            "b1_success": meta.get("b1_success"),
+            "b1_failure": meta.get("b1_failure"),
+            "target_source": meta.get("target_source"),
+            "robot_blank_cam": meta.get("robot_blank_cam"),
+            "instruction_target": meta.get("instruction_target"),
+            "named_object": meta.get("named_object"),
+            "pointing": meta.get("pointing"),
+            "went_to": meta.get("went_to"),
+            "tracker_on": meta.get("tracker_on"),
+            "replay_json": meta.get("replay_json"),
+            "state_dim": meta.get("state_dim"),
             "language": meta.get("language"),
             "language_scene": meta.get("language_scene"),
             "sanity": meta.get("sanity"),
@@ -1735,7 +2059,6 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
             "distractor_pos": meta.get("distractor_pos"),
             "init_pos": meta.get("init_pos"),
             "init_vel": meta.get("init_vel"),
-            "n_hand_frames": meta.get("n_hand_frames"),
             "close_gate": meta.get("close_gate"),
             "close_gate_log": meta.get("close_gate_log"),
             "ps_close": meta.get("ps_close"),
@@ -1851,6 +2174,30 @@ def build_g1_report(summaries: list[dict], args, wall: float) -> dict:
     return report
 
 
+def load_replay(paths: list[str], house_split: str | None = None) -> dict[int, dict]:
+    """episode seed → collect json meta (+ ``_path``). With ``house_split``: test houses only."""
+    test = None if house_split is None else set(json.loads(Path(house_split).read_text())["test"])
+    out = {}
+    for p in paths:
+        m = json.loads(Path(p).read_text())
+        if test is not None and m.get("house_usd") not in test:
+            raise SystemExit(f"{p}: house {m.get('house_usd')} is not a test house of {house_split}")
+        m = {k: m[k] for k in ("seed", "asset_seed", "speed_m_s", "category", "init_pos", "on_table",
+                               "language", "house_usd") if k in m}
+        out[int(m["seed"])] = dict(m, _path=str(p))
+    return out
+
+
+def c7_summary(recs: list[dict]) -> dict:
+    """C7 scoring: went_to == named object (swap: the named distractor counts as success)."""
+    n = len(recs)
+    hit = sum(1 for r in recs if (r.get("went_to") or {}).get("went_to") == r.get("named_object"))
+    pts = [r["pointing"] for r in recs if (r.get("pointing") or {}).get("box_px") is not None]
+    return {"n": n, "went_to_named": hit, "went_to_named_rate": hit / n if n else None,
+            "b1_success": sum(bool(r.get("b1_success")) for r in recs),
+            "pointing_pick_correct": sum(bool(p.get("pick_correct")) for p in pts), "pointing_n": len(pts)}
+
+
 def main() -> None:
     """Entry point. Start Isaac, load scene + policy, sweep speeds, write report.
 
@@ -1908,12 +2255,34 @@ def main() -> None:
     if getattr(args, "device", None):
         cfg.setdefault("sim", {})["device"] = args.device
 
+    args._replay = load_replay(args.replay_json, args.house_split) if args.replay_json else None
+    if args._replay:
+        seeds = {int(m["asset_seed"]) for m in args._replay.values()}
+        if len(seeds) != 1:
+            raise SystemExit(f"--replay-json episodes span asset seeds {sorted(seeds)}: one house per process")
+        args.seed = seeds.pop()
+        args.speeds = sorted({float(m["speed_m_s"]) for m in args._replay.values()})
+        if int(cfg.get("scene", {}).get("mode", 1)) != 2:
+            raise SystemExit("--replay-json needs a Mode 2 config (-c sim/mode2_cfg.yaml)")
     # Create a new scene for each speed.
     scene = Phase0Scene(cfg, enable_cameras=True, object_usd=args.object_usd,container_usd=args.container_usd,asset_seed=int(args.seed),
                          distractor_usd=getattr(args, "distractor_usd", None))
     
     # Load the policy for the given checkpoint.
     policy = load_policy(args.checkpoint,device,n_action_steps=args.n_action_steps)
+    resolve_frame_defaults(args, policy.foresight_frames)
+    args._pointing_head = None
+    if args.cond_source == "filter" and args.target_source == "pointing":
+        if not args.pointing_head:
+            raise SystemExit("--target-source pointing needs --pointing-head (or --target-source spawn = oracle)")
+        if not bool(getattr(policy.config, "train_expert_only", False)):
+            raise SystemExit("pointing head reads the frozen base VLM; this checkpoint trained its VLM")
+        from policy.pointing import PointingHead
+
+        args._pointing_head = PointingHead.load(args.pointing_head).to(device).eval()
+    logging.info("target source: %s (head %s)  blank_cam=%s policy_only=%s  instruction_target=%s",
+                 args.target_source if args.cond_source == "filter" else "n/a (oracle)", args.pointing_head,
+                 args.blank_cam, args.blank_cam_policy_only, args.instruction_target)
 
     # Start a fresh metrics file so old trials do not mix into this run.
     metrics_path = out_dir / "metrics.jsonl"
@@ -1925,9 +2294,12 @@ def main() -> None:
     summaries = []
     wall0 = time.time()
     for speed in args.speeds:
+        if args._replay:
+            args.episode_seeds = sorted(s for s, m in args._replay.items() if float(m["speed_m_s"]) == speed)
         summaries.append(eval_speed_bin(args, scene, policy, float(speed), metrics_path))
     wall = time.time() - wall0
     report = build_g1_report(summaries, args, wall)
+    report["c7"] = c7_summary([json.loads(x) for x in metrics_path.read_text().splitlines() if x.strip()])
     report_path = out_dir / "gate_g1_report.json"
     with open(report_path, "w") as fp:
         json.dump(report, fp, indent=2)
