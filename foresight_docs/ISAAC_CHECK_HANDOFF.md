@@ -16,11 +16,69 @@ Full procedure and column meanings: [`SERVER_CHECKLIST_TRACKING.md`](SERVER_CHEC
 (Steps 1, 8, 9b). Gate numbers come from [`DESIGN_V3.md`](DESIGN_V3.md) §4.2–4.3 and
 [`GATES.md`](GATES.md); do not quote them from memory.
 
-Common environment:
+**Status 2026-12-20, after the first smoke** (seed 9200, 0.20 m/s): the wrist took over at
+t = 0.67 s with the object still 64 mm off the pinch, lost it at 0.97 s, and was blocked by
+`margin` until the close (63 frames). `verdict ok = 0`. Two facts came out of it:
+- `data/diag/track_noise_v1.yaml` was measured on **25° tilt** data, so its `wrist:` and
+  `handoff:` values do not apply to the fixed mount;
+- the pinch pixel is 29 px from the bottom edge, which is below `margin_px` = 30.
+
+**Do Task 0 first.** Steps 2–6 wait until the switch rule is updated from its numbers.
+
+Common environment. This checkpoint is a `label_shift` one, so every eval needs `--claim-timing on`:
 
 ```bash
-CK="CHECKPOINT=<ckpt> POINTING_HEAD=<head.pt> TRACK_NOISE=<noise.yaml> DEVICE=cuda:0"
+CK="CHECKPOINT=runs/pilot/action_v1/pretrained_model POINTING_HEAD=runs/pointing/seen_v1/pointing_head.pt DEVICE=cuda:0"
 ```
+
+## Task 0. Pad-timing sweep: when does the object come between the pads?
+
+Goal: measure, per object and per speed, when the object centre comes near the pinch (≤ 10 mm
+in the plane) and when it is fully between the pads, measured against the policy's first close.
+Also record what each camera has at that moment. The static→wrist switch will be redesigned
+from these numbers, so do not change any logic.
+
+```bash
+OBJS="egg kiwi lemon lime onion cube_blue cube_red cube_green cube_yellow"   # sim/mode2_cfg.yaml object_categories
+for OBJ in $OBJS; do
+  env $CK OUT=<abs>/data/eval/pad_timing/$OBJ ARMS="hsv_cv handoff" TRIALS=3 SPEEDS="0.0 0.10 0.15 0.20" \
+    EXTRA="--claim-timing on --force-target $OBJ --close-gate-max-wait 0" \
+    bash eval/launch_tracking_ablation.sh
+done
+PYTHONPATH=. python tools/diag/pad_timing.py <abs>/data/eval/pad_timing/*/hsv_cv \
+  --json <abs>/data/eval/pad_timing/pad_timing_hsv_cv.json
+PYTHONPATH=. python tools/diag/pad_timing.py <abs>/data/eval/pad_timing/*/handoff \
+  --json <abs>/data/eval/pad_timing/pad_timing_handoff.json
+```
+
+Notes:
+- **No `TRACK_NOISE`.** The 25° file does not fit the fixed mount, so defaults are used. The
+  timing comes from sim truth; the wrist tracker columns are secondary.
+- `--close-gate-max-wait 0` means the gate never holds a close, so `t_close` is the policy's own
+  close. The verdict at that moment is still logged.
+- `hsv_cv` is the static-only approach (the reference). `handoff` runs on the same seeds and
+  shows what the wrist tracker did.
+- 9 objects × 4 speeds × 3 trials × 2 arms = 216 episodes.
+- Egg: HSV does not initialise on it (known, DESIGN_V3 §5). Run it anyway and report what happens.
+
+Send back:
+- both printed tables and both json files;
+- the `n` per (object, speed), and any `skipped` lines;
+- for each object, one episode's debug MP4 at 0.20 m/s (`DEBUG=1` on one extra
+  `TRIALS=1 SPEEDS="0.20"` run, `hsv_cv` arm).
+
+How to read the columns (tool docstring; all times are lead = t_close − t):
+
+| Column | Meaning |
+|---|---|
+| `centred lead s` / `settled lead s` | first time the object came within 10 mm of the pinch / start of the last unbroken centred run before the close |
+| `between lead s`, `between@close` | centred **and** the pinch line inside the object **and** it fits the open pads; share of closes that happened grasp-ready |
+| `xy@close mm` | object centre to pinch at the first close (true alignment error) |
+| `static blind s` | close time minus the last static point |
+| `static@centred`, `wrist img@centred`, `margin@centred px` | at the centred moment: static still had a point; the object projects into the wrist image; its distance to the nearest image edge (compare with `margin_px` 30) |
+| `margin@close px`, `wrist trk@centred`, `wrist trk@close` | wrist label margin at close; wrist tracker in TRACK (handoff arm) |
+
+Stop rule: none (measurement only). Report crashes per object; do not patch.
 
 ## 1. Tests (torch + cv2 present)
 
@@ -38,7 +96,7 @@ PYTHONPATH=. python -m pytest -q -rs \
 ## 2. Handoff smoke (1 episode)
 
 ```bash
-env $CK OUT=<abs>/data/eval/handoff_smoke ARMS="handoff" TRIALS=1 SPEEDS="0.20" DEBUG=1 \
+env $CK OUT=<abs>/data/eval/handoff_smoke ARMS="handoff" TRIALS=1 SPEEDS="0.20" DEBUG=1 EXTRA="--claim-timing on" \
   bash eval/launch_tracking_ablation.sh
 ```
 
@@ -54,7 +112,7 @@ env $CK OUT=<abs>/data/eval/handoff_smoke ARMS="handoff" TRIALS=1 SPEEDS="0.20" 
 ## 3. Scout (n = 20, same seeds for every arm)
 
 ```bash
-env $CK OUT=<abs>/data/eval/handoff_scout ARMS="hsv_kalman hsv_cv handoff" TRIALS=20 \
+env $CK OUT=<abs>/data/eval/handoff_scout ARMS="hsv_kalman hsv_cv handoff" TRIALS=20 EXTRA="--claim-timing on" \
   bash eval/launch_tracking_ablation.sh
 python eval/summarize_tracking.py <abs>/data/eval/handoff_scout/*/ --common-seeds --blind-from-h5 \
   --json <abs>/data/eval/handoff_scout/summary_common.json

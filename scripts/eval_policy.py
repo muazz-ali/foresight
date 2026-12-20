@@ -154,6 +154,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output_dir", default=str(FORESIGHT_ROOT / "data" / "p1_throw" / "eval"))
     p.add_argument("--seed", type=int, default=9000)
     p.add_argument("--object-usd", default=None)
+    p.add_argument(
+        "--force-target", default=None,
+        help="Mode 2 only: pin the target category for every episode (e.g. onion, cube_red; one of "
+             "scene.object_categories). Diagnostics such as the pad-timing sweep "
+             "(tools/diag/pad_timing.py); default off = the seed draws the target.")
     p.add_argument("--container-usd", default=None)
     p.add_argument("--debug", action="store_true", help="DEBUG logs + write stitched MP4 per episode")
     p.add_argument(
@@ -1331,6 +1336,7 @@ def run_episode_policy(
     diag_mount = getattr(scene, "wrist_mount", None)
     _size = getattr(scene, "_object_size", None)
     diag_size = np.full(3, np.nan) if _size is None else np.asarray(_size, dtype=np.float64).reshape(3)
+    meta["object_size_m"] = [float(x) for x in diag_size]  # target box size (diagnostics only)
     log["d_k"], log["anchor"] = [], []  # anchored slots only (NaN on held slots)
     plan: deque = deque()  # buffer off: actions in play order
     steps_since_plan = n_exec  # buffer on: replan on the first step, then every n_exec steps
@@ -2226,6 +2232,11 @@ def _save_conditioning_trace(
         "track": meta.get("track"),
         "label_timing": meta.get("label_timing"),
         "wrist_mount": meta.get("wrist_mount"),
+        # Target geometry for offline diagnostics (tools/diag/pad_timing.py); sim facts, never policy input.
+        "category": meta.get("category"),
+        "usd": meta.get("usd"),
+        "object_half_height": meta.get("object_half_height"),
+        "object_size_m": meta.get("object_size_m"),
         **{k: meta[k] for k in ("max_stage", "z_max", "z_end", "z_min") if k in meta},
         **episode_for_json(episode),
     }
@@ -2706,6 +2717,17 @@ def main() -> None:
     # Create a new scene for each speed.
     scene = Phase0Scene(cfg, enable_cameras=True, object_usd=args.object_usd,container_usd=args.container_usd,asset_seed=int(args.seed),
                          distractor_usd=getattr(args, "distractor_usd", None))
+    if args.force_target:
+        # Pin the Mode 2 target (same mechanism as run_mode2.py --force-target): every episode
+        # uses this category; layouts and motion still come from the episode seed.
+        if getattr(args, "_replay", None):
+            raise SystemExit("--force-target and --replay-json both pick the target: use one")
+        cubes = getattr(scene, "_mode2_cubes", None) or {}
+        if int(getattr(scene, "_mode", 1)) != 2 or args.force_target not in cubes:
+            raise SystemExit(f"--force-target {args.force_target!r}: needs a Mode 2 config and one of "
+                             f"{sorted(cubes)}")
+        scene._mode2_force_target = str(args.force_target)
+        logging.info("force target: %s (every episode)", args.force_target)
     
     # Load the policy for the given checkpoint.
     policy = load_policy(args.checkpoint,device,n_action_steps=args.n_action_steps)
