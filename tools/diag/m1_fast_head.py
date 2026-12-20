@@ -50,7 +50,6 @@ A sidecar ``siam.json`` (crop, scale_ref_px, camera, label half-size) is written
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import glob
 import json
 import os
@@ -158,7 +157,8 @@ def load_dataset(root: Path, camera: str = "static") -> list[dict]:
 def load_h5_dir(d: Path, camera: str = "static", max_eps: int | None = None) -> list[dict]:
     """Collect H5s (sim/collect.py): images of ``camera``, oracle pose, TCP pose, pointing labels.
 
-    Episode id = index in sorted path order. ``table_z`` / wrist tilt from the sibling JSON meta.
+    Episode id = index in sorted path order. ``table_z`` from the sibling JSON meta. Wrist
+    episodes recorded with a tilted wrist camera (removed option) are skipped with a warning.
     """
     import h5py
 
@@ -188,7 +188,10 @@ def load_h5_dir(d: Path, camera: str = "static", max_eps: int | None = None) -> 
                  "point_wrist_valid": None if g("point_wrist_valid") is None else g("point_wrist_valid").astype(bool)}
         e["table_z"] = float(meta.get("table_z", np.nan))
         tilt = meta.get("calibration", {}).get("wrist_cam", {}).get("tilt_deg")
-        e["wrist_tilt_deg"] = None if tilt is None else float(tilt)
+        if camera == "wrist" and tilt is not None and float(tilt) != 0.0:
+            print(f"[m1] skip {p.name}: recorded with wrist tilt {tilt} deg (tilt option removed; the "
+                  "fixed-mount geometry would mis-lift its pixels)", flush=True)
+            continue
         eps.append(e)
     return eps
 
@@ -686,8 +689,6 @@ def main() -> None:
     ap.add_argument("--camera", choices=["static", "wrist"], default="static")
     ap.add_argument("--wrist-max-gap", type=float, default=0.20,
                     help="--camera wrist: frames with |object − TCP| <= this (m) and a valid label")
-    ap.add_argument("--wrist-tilt", type=float, default=None,
-                    help="--camera wrist: override wrist_camera.tilt_deg (default: H5 meta, else --cfg)")
     ap.add_argument("--scale-ref-px", type=float, default=0.0,
                     help="scale-normalised crops (object half-size → this many px); 0 = native (default)")
     a = ap.parse_args()
@@ -711,12 +712,10 @@ def main() -> None:
         from interfaces.wrist_cam import WristMount
         from perception.wrist_measure import lift_wrist
 
-        base_mount = WristMount.from_cfg(cfg)
+        mount = WristMount.from_cfg(cfg)
 
         def wrist_lift(e):
-            tilt = a.wrist_tilt if a.wrist_tilt is not None else e.get("wrist_tilt_deg")
-            m = base_mount if tilt is None else dataclasses.replace(base_mount, tilt_deg=float(tilt))
-            return lambda k, u, z: lift_wrist(u, z, e["ee_pos"][k], e["ee_quat"][k], m)
+            return lambda k, u, z: lift_wrist(u, z, e["ee_pos"][k], e["ee_quat"][k], mount)
     eps_sorted = sorted(eps, key=lambda e: e["ep"])
     if a.train_eps is not None:
         tr = pick_eps(eps_sorted, a.train_eps)

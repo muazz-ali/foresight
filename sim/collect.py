@@ -169,11 +169,13 @@ def write_episode_h5(
     path: Any,
     episode: dict[str, Any],
     extra: dict[str, Any] | None = None,
+    attrs: dict[str, Any] | None = None,
 ) -> None:
     """Write the same episode arrays collect and eval log. Cond must be 4-D.
 
     One dataset per array, gzip-packed. ``extra`` adds small per-episode items
-    (speed, seed, success, delta). Wrong-shaped policy numbers raise an error
+    (speed, seed, success, delta); ``attrs`` small file attributes (e.g. eval's
+    ``label_timing``). Wrong-shaped policy numbers raise an error
     here, so bad data never lands on disk.
     """
     import h5py
@@ -181,6 +183,8 @@ def write_episode_h5(
     with h5py.File(path, "w") as fp:
         fp.attrs["conditioning_layout"] = ",".join(CONDITIONING_LAYOUT)
         fp.attrs["conditioning_dim"] = int(CONDITIONING_DIM)
+        for k, v in (attrs or {}).items():
+            fp.attrs[k] = v
         for k, v in episode.items():
             a = np.asarray(v)
             if a.size == 0:

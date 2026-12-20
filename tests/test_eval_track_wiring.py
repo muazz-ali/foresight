@@ -1,7 +1,8 @@
 """eval_policy ↔ control/track_runtime wiring on the Isaac-free fakes (needs torch, like
 tests/test_eval_runtime_contract.py). Checks: default kalman mode feeds the estimator state
-untouched; fusion mode feeds the fused state; a servo anchor replaces p̂ XY for the re-anchor
-and the latch anchor; --require-valid-to-close holds the first close; logs + meta present."""
+untouched; cv mode feeds the static CV-fit state; the handoff wrist-alignment anchor replaces p̂ XY
+for the re-anchor and the latch anchor (v̂ FF stays the tracked v̂); the close gate holds the first
+close and logs every held frame + the outcome; logs + meta present."""
 
 from __future__ import annotations
 
@@ -57,41 +58,41 @@ def test_default_kalman_mode_feeds_estimator_state_and_logs(monkeypatch):
     np.testing.assert_allclose(episode["anchor"][:, 0], 0.45 + 0.1 * t, atol=1e-9)
     for k in LOG_KEYS:
         assert episode[f"trk_{k}"].shape == (10,)
-    assert np.all(episode["trk_servo_active"] == 0) and np.all(episode["close_held_invalid"] == 0)
+    assert np.all(np.isnan(episode["trk_align_active"])) and np.all(episode["close_held_invalid"] == 0)  # handoff-only column
     assert meta["track_config"]["mode"] == "kalman"
     assert meta["track"]["summary"]["mode"] == "kalman" and "diag" in meta["track"]
     assert episode["est_err_mm"].shape == (10,) and episode["obj_pos_capture"].shape == (10, 3)
 
 
-def test_fusion_mode_feeds_the_fused_state(monkeypatch):
-    episode, meta = _run(monkeypatch, TrackConfig(mode="fusion"))
+def test_cv_mode_feeds_the_static_fit_state(monkeypatch):
+    episode, meta = _run(monkeypatch, TrackConfig(mode="cv"))
     c = episode["conditioning"]
-    # Fused from noisy lifts: close to the KF line but not equal to it.
+    # CV fit of the noisy lifts: close to the KF line but not equal to it.
     t = np.arange(10) * 0.04
     err = np.abs(c[:, 0] - (0.45 + 0.1 * t))
     assert err.max() < 0.02 and err.max() > 1e-6
-    np.testing.assert_allclose(c[:, 0], episode["trk_fused_pos_x"], atol=1e-6)
+    np.testing.assert_allclose(c[:, 0], episode["trk_fit_pos_x"], atol=1e-6)
     np.testing.assert_allclose(c[:, 2], 0.05)  # z = estimator plane, never GT (0.03)
-    assert meta["track"]["summary"]["mode"] == "fusion" and meta["track"]["summary"]["n_static_meas"] == 10
+    assert meta["track"]["summary"]["mode"] == "cv" and meta["track"]["summary"]["n_static_meas"] == 10
 
 
-def test_servo_anchor_replaces_p_hat_for_re_anchor_and_latch(monkeypatch):
+def test_align_anchor_replaces_p_hat_for_re_anchor_and_latch(monkeypatch):
     shift = np.array([0.004, -0.003])
     real_step = TrackRuntime.step
 
-    def servo_step(self, *a, **k):
+    def align_step(self, *a, **k):
         out = real_step(self, *a, **k)
         if out.state is None:
             return out
         return TrackOut(out.state, out.state.position[:2] + shift, True, True, dict(out.log))
 
-    monkeypatch.setattr(TrackRuntime, "step", servo_step)
+    monkeypatch.setattr(TrackRuntime, "step", align_step)
     episode, meta = _run(monkeypatch, est_pos=(0.45, 0.0, 0.40), grip=0.0)
     t = np.arange(10) * 0.04
-    # Frame 0 free: anchor = servo anchor (p̂ + shift); cond keeps the tracked p̂.
+    # Frame 0 free: anchor = wrist alignment anchor (p̂ + shift); cond keeps the tracked p̂.
     np.testing.assert_allclose(episode["anchor"][0, :2], np.r_[0.45, 0.0] + shift, atol=1e-9)
     np.testing.assert_allclose(episode["conditioning"][0, :2], [0.45, 0.0], atol=1e-9)
-    # Latch at frame 1 = the servo anchor at that capture; v̂ FF stays the tracked v̂.
+    # Latch at frame 1 = the alignment anchor at that capture; v̂ FF stays the tracked v̂.
     np.testing.assert_allclose(meta["hold_anchor"][:2], np.r_[0.45 + 0.1 * t[1], 0.0] + shift, atol=1e-9)
     np.testing.assert_allclose(meta["hold_anchor"][2], 0.40)
     np.testing.assert_allclose(episode["v_ff"][0, 0], 0.1)
@@ -109,5 +110,39 @@ def test_require_valid_to_close_holds_first_close(monkeypatch):
                          grip=0.0, valid_close_max_wait=3)
     assert episode["close_held_invalid"].tolist() == [1.0] * 3 + [0.0] * 7
     assert episode["gripper"].tolist() == [1.0] * 3 + [0.0] * 7
-    assert meta["track"]["valid_close_log"][0]["wait"] == 3
+    vlog = meta["track"]["valid_close_log"]
+    assert [r["outcome"] for r in vlog] == ["hold"] * 3 + ["timeout"] and [r["wait"] for r in vlog] == [0, 1, 2, 3]
     assert meta["hold_latch_t"] == pytest.approx(0.16)  # first capture after the first sent close (frame 3)
+
+
+def test_handoff_mode_holds_the_first_close_on_the_wrist_verdict(monkeypatch):
+    """--track-mode handoff: the close gate is on without --require-valid-to-close; the policy
+    state is the runtime's (frozen) state and the anchor the wrist alignment anchor."""
+    from interfaces.wrist_cam import WristMount
+
+    monkeypatch.setattr(FakeScene, "wrist_mount", WristMount(), raising=False)
+    shift = np.array([0.002, -0.001])
+    seen = {}
+
+    def verdict_step(self, t_cap, static_rgb, wrist_rgb, est, ee_pos, ee_quat, ee_vel_xy=None, gripper_width=None,
+                     *, est_state=None, latched=False, repoint_fn=None, wrist_depth_m=None):
+        seen.setdefault("depth", []).append(wrist_depth_m)
+        log = dict.fromkeys(LOG_KEYS, float("nan"))
+        log["verdict_code"] = 5.0  # misaligned
+        st = est_state
+        return TrackOut(st, None if st is None else st.position[:2] + shift, st is not None, False, log)
+
+    monkeypatch.setattr(TrackRuntime, "step", verdict_step)
+    cfg = TrackConfig(mode="handoff", wrist=True, wrist_tracker="numpy")
+    assert not cfg.require_valid_to_close and cfg.close_gate_on
+    episode, meta = _run(monkeypatch, cfg, est_pos=(0.45, 0.0, 0.40), grip=0.0, valid_close_max_wait=3)
+    assert episode["close_held_invalid"].tolist() == [1.0] * 3 + [0.0] * 7
+    assert episode["gripper"].tolist() == [1.0] * 3 + [0.0] * 7
+    vlogs = meta["track"]["valid_close_log"]
+    assert [r["outcome"] for r in vlogs] == ["hold"] * 3 + ["timeout"]
+    vlog = vlogs[-1]
+    assert vlog["wait"] == 3 and vlog["close_ok"] is False and vlog["verdict_code"] == 5.0
+    assert vlog["verdict"] == "misaligned" and all(r["verdict"] == "misaligned" for r in vlogs)
+    np.testing.assert_allclose(episode["anchor"][0, :2], np.r_[0.45, 0.0] + shift, atol=1e-9)
+    assert seen["depth"] and all(d is None for d in seen["depth"])  # FakeScene has no wrist depth camera
+    assert meta["track_config"]["mode"] == "handoff" and "verdict_codes" in meta["track"]

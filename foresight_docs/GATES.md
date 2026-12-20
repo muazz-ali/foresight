@@ -68,7 +68,7 @@ All rows **PROPOSED** (nothing measured in Isaac yet). Commands:
 | W2 | **Handoff timing** | per episode: first frame with `trk_handoff_state` = TRACK (2) vs the first frame of the last static hand-gated run before close (`trk_last_gated`) | **PROPOSED:** TRACK starts ≥ 10 frames before the static camera goes blind, in ≥ 95 % of episodes (no scorer script yet; read the `trk_*` columns of `_cond.h5`) | `_cond.h5` |
 | W3 | **No blind gap** | `track.summary.max_blind_s` per episode | **PROPOSED:** ≤ 1 frame (1/30 s ≈ 0.033 s) in ≥ 95 % of episodes, i.e. `max_blind_p95_s` ≤ 0.034 | `summary.json` |
 | W4 | **Identity** | `wrong_object_rate` (p̂ at close nearer a distractor than the target; Mode 2 cfg) | **PROPOSED:** each wrist arm ≤ the `hsv_kalman` arm on the same seeds (wrist must not add wrong locks); ≤ 5 % before any claim run. Expect W4 to fail while pointing has 18.56 % wrong-object init (`runs/pointing/seen_v1/report.json`) | `summary.json` |
-| W5 | **Final error** | `est_err_at_close` per arm, same seeds | **PROPOSED:** report median / p95 per arm; a fusion arm replaces the default only if its p95 is lower than `hsv_kalman` and W0–W4 pass | `summary.json`, `summary_by_speed.json` |
+| W5 | **Final error** | `est_err_at_close` per arm, same seeds | **PROPOSED:** report median / p95 per arm; a tracking arm (`cv` / `handoff`) replaces the default only if its p95 is lower than `hsv_kalman` and W0–W4 pass | `summary.json`, `summary_by_speed.json` |
 
 Sample size: n = 20 per speed is a scout (no decision except "stop"); decisions need
 n ≥ 80 per cell (AGENTS.md).

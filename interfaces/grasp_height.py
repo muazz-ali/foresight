@@ -93,8 +93,7 @@ def wrist_cam_pose_from_ee(
         dtype=np.float64,
     ).reshape(4)
     # ee_quat ≈ hand quat when tcp quat is identity (our DiffIK default).
-    # Math lives in interfaces/wrist_cam.py; pass ``mount_quat_wxyz(mount)`` as
-    # ``wrist_quat_wxyz`` when the camera is tilted (the default here is tilt 0).
+    # Math lives in interfaces/wrist_cam.py (mount_quat_wxyz = the yaml quat, default here).
     cam_pos, R_wc = cam_pose_from_ee(
         ee_pos, ee_quat_wxyz, tcp_offset_m=tcp, cam_pos_m=wpos, cam_quat_wxyz=wq
     )

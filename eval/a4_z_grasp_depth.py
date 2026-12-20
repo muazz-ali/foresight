@@ -68,7 +68,7 @@ def _init():
     _Z_BIAS_M = float(ch.get("depth_z_bias_m", 0.0))
     _TCP = np.asarray(robot["tcp_offset"], dtype=np.float64).reshape(3)
     _WRIST_POS = np.asarray(wrist.get("pos", [0.065, 0.0, 0.0]), dtype=np.float64).reshape(3)
-    # Mount quat incl. wrist_camera.tilt_deg (= yaml quat at tilt 0).
+    # Mount quat from the one accessor the scene spawn uses (= yaml quat).
     from interfaces.wrist_cam import WristMount, mount_quat_wxyz
 
     _WRIST_QUAT = mount_quat_wxyz(WristMount.from_cfg(_CFG))

@@ -131,7 +131,7 @@ One rule set shared by `policy/convert_h5.py`, `policy/transforms.py` and
    (SmolVLA in LeRobot 0.3.3 reads `actions_id_pad`, the dataset writes `action_is_pad`).
 9. **Splits.** Validation episodes come from houses never seen in training.
 
-### 4.2 Static → wrist handoff and dual-camera fusion (2026-12-19)
+### 4.2 Static CV fit and wrist handoff (2026-12-19; parallel fusion removed 2026-12-20)
 
 Status: **code done offline (S1–S5), Isaac-unverified.** Every number marked PROPOSED
 below is a placeholder until measured (TASKS T4). Server checklist:
@@ -151,37 +151,131 @@ wrong (`wrist_cam_z` constant in 688/688 recordings, median 349 mm off at close)
 |---|---|---|
 | Wrist pose | Rebuild from the **post-step** TCP pose + fixed mount; never read Isaac's cached camera pose (`CameraCfg.update_latest_camera_pose` default False + pre-step read) | `interfaces/wrist_cam.py` |
 | Cameras | **Static far, wrist near.** Wrist acquires when the object is ≤ 0.20 m from the TCP, or the static camera is hand-gated / has no point. States FAR → ACQUIRE → TRACK → LOST | `perception/wrist_measure.py` `WristHandoff` |
-| Merge | Points of the **same instant** (< 1 ms apart) are merged once in information form, never fed as two points | `perception/fusion.py` `merge_same_instant` |
-| Fit | **Weighted CV least squares over 10–15 points** (`min_frames` 10, `max_frames` 15), full 2×2 covariances, real timestamps, no acceleration fit | `DualCamFuser` |
-| Gate | Mahalanobis χ²₂(99 %) = **9.21**, per camera first, then the merged point | `DualCamFuser` |
-| Kalman | Only as fallback / comparison arm (`--velocity-source kalman`), and today's default path (`--track-mode kalman`) | `control/track_runtime.py` |
-| Wrist servo | Near the object (`--servo-gap-m` 0.08 m), anchor XY = TCP + wrist relative offset (object − pinch from the hand chain). It **replaces** p̂ XY for re-anchor and latch (never added), clipped to **15 mm** (`--servo-max-m`) around p̂; v̂ feed-forward stays the fused v̂ | `TrackRuntime`, `rel_offset` |
+| Fit | **Weighted CV least squares over 10–15 static points** (`min_frames` 10, `max_frames` 15), full 2×2 covariances, real timestamps, no acceleration fit. Static camera only: wrist points are **never** fitted (§4.3) | `perception/cv_fit.py` `CVFit`, `--track-mode cv` |
+| Gate | Mahalanobis χ²₂(99 %) = **9.21** per point; a stale / duplicate capture (t ≤ newest) is dropped, not double counted; re-init after 8 rejected-only frames | `CVFit.push` |
+| Kalman | Today's default path and the baseline arm (`--track-mode kalman`) | `control/track_runtime.py` |
+| Near the object | Sequential handoff, §4.3 (`--track-mode handoff`) | `TrackRuntime._handoff_frame` |
 | Tracker | **Learned tracker primary, HSV fallback** per frame; re-point after 15 consecutive misses away from the hand | `perception/fast_head.py`, `--static-tracker learned` |
 | Templates | **One template per camera** instance; static and wrist never share. Only a hue histogram goes from static to wrist (identity check) | `LearnedTracker`, `seed_identity` |
 | Covariance | Per point: pixel (J σ² Jᵀ / conf²) + calibration + robot pose + timing + plane height. **Low confidence inflates the pixel term** | `measurement_cov`, `wrist_meas_cov` |
 
 Why CV fit, not Kalman: on the same HSV points (72 episodes, 5 unseen houses) the
 10–15 frame CV fit beat `CVKalman` at the last frame before close (median 3.29 vs
-5.08 mm, velocity p95 1.31 vs 2.43 cm/s). Why the servo: a static↔wrist calibration
-offset goes straight into world error (offline: 3 mm offset → 3 mm world error); the
-relative offset measured by the wrist does not depend on where the world thinks the arm is.
+5.08 mm, velocity p95 1.31 vs 2.43 cm/s). Why the wrist offset is used relative (object −
+TCP), never as a world point: a static↔wrist calibration offset goes straight into world
+error (offline: 3 mm offset → 3 mm world error); the relative offset measured by the wrist
+does not depend on where the world thinks the arm is.
+
+**Removed 2026-12-20:** the parallel static+wrist fusion (`perception/fusion.py`
+`DualCamFuser`, same-instant merge, `--track-mode fusion`), the bounded wrist servo
+(`--wrist-servo`), the Kalman-velocity arm (`--velocity-source kalman`) and launcher arms
+`dual_*`. Replaced by the sequential handoff (§4.3). Mode `fusion` is now `cv` (static
+only); a noise file key `fuser` is now `fit` (an old key raises an error, never a silent miss).
 
 **Error budget.** Same law as §2, `e = ε_p + δv / K`, but near close **ε_p is now the
 wrist error** (wrist sees the object at ~0.3–0.8 mm/px) instead of a coasting static
-estimate, and the coast term `δv · T` disappears when the wrist keeps supplying points.
-Offline Monte Carlo of the fuser (synthetic, not a gate): see the table in §5.
+estimate, and the coast term `δv · T` disappears when the wrist keeps supplying fresh
+offsets (§4.3).
 
-**Wrist tilt option.** `wrist_camera.tilt_deg` pitches the wrist view toward the pinch
-point. **Default 0 (bit-identical to the old mount).** At tilt 0 the object centre sits
+**Wrist tilt (option removed 2026-12-20).** `wrist_camera.tilt_deg` used to pitch the wrist
+view toward the pinch point (default 0). The option is gone: the mount is the yaml
+`quat_wxyz`, and a config with `tilt_deg` ≠ 0 is refused (`WristMount.from_cfg`). History: At tilt 0 the object centre sits
 near pixel (240, 326) just before close, 34 px from the bottom edge, with only 15 mm
 geometric margin. 15–25° is the candidate band, **to be tested in Isaac** (finger
 occlusion is not in the geometry numbers).
+**2026-12-20 (Isaac renders, last frames):** at 0 / 15 / 25° about 70 % of the object
+is visible between the pads in every case. Tilt moves the object toward the image centre,
+but the white hand body enters the bottom of the view and hides the same part the image
+edge cut at 0°. The edge-margin gain above ignored the hand body: **no visibility gain**.
+**Decision: keep tilt 0** (no new data / retraining, the image-edge cut is exactly known
+for the truncation correction, and a tilted mount needs a hand-body mask). Check on
+existing H5s: `point_wrist_visible_frac` over the last 20 pre-close frames, tilt 25
+collection vs tilt 0 data; do not mix tilt-25 demos into tilt-0 training.
 
 **What this does NOT solve.** Wrong-object initialisation. Gating cannot fix it: once the
 window locks onto the wrong object, the right one is the "outlier". Measured pointing
 (`runs/pointing/seen_v1/report.json`): multi-object pointing 70.95 %, centre inside the
 target box 38.66 %, correct tracker init after snap 61.27 %, **wrong-object init 18.56 %**,
 egg HSV init hit 1.67 % with the GT box. That is the pointing head's / re-point's job.
+
+### 4.3 Sequential handoff: static gives (p, v), wrist only aligns (2026-12-20)
+
+Status: **code done offline (`--track-mode handoff`), Isaac-unverified.** Replaced the
+parallel fusion (removed, §4.2): the two cameras are **never merged**.
+
+| Phase | What runs | Rule |
+|---|---|---|
+| Far | Static only | Same weighted CV fit (10–15 points) → p, v |
+| Freeze | — | At the first wrist TRACK frame with a full fit window, or the first static hand-gate frame. **No static point is used after it** (the hand starts covering the object → biased centroids, then blind). p̂(t) = p_f + v_f (t − t_f) |
+| Near | Wrist = alignment only | Each wrist hit: object in the robot's own frame, ee(t_i) + rel_i (hand chain only, robot translation error cancels). Anchor = mean over the last 0.10 s of [ee(t_i) + rel_i + v_f (t − t_i)]; replaces p̂ XY for re-anchor, latch **and the policy's conditioning** (so the policy and the arm see the same object); clipped to 30 mm around the static forecast (a larger jump = wrong object). Feed-forward stays v_f |
+| Close | Wrist final verdict | The policy's first close waits (≤ `--close-gate-max-wait`) until (XY) a wrist hit ≤ 0.07 s old says ‖(p_w − ee) + (v_f − v_tcp)·t_close‖ ≤ **w = 10 mm** with t_close = `gripper_close_time_s` (0.180), and (Z) the wrist depth between the fingertips ≤ pinch depth − 5 mm (object top above the pinch line; pinch depth 103.4 mm on the fixed mount, expert grasps 10 mm below the top). The verdict only holds a close, it never triggers one: *when* stays the policy's `g_k` |
+| Miss | Static back | Wrist not tracking + static measuring (not gated) for 3 frames → unfreeze, the static fit resumes |
+
+Why it should beat static-only (arithmetic, same law `e = ε_p + δv/K`):
+static only coasts the blind 0.667 s, `3.3 mm + 1.31 cm/s × 0.667 s ≈ 12 mm`, measured
+p95 13.50 mm (§4.2) > w. Here the coast is replaced by a fresh wrist offset every frame, so
+the δv·T term becomes δv × (age of the newest hit ≈ 1 frame) and the robot↔camera
+calibration cancels (relative measurement). Remaining near-close terms: wrist pixel noise
+(5.22 px × 0.10 m / 240 px ≈ 2.2 mm), controller lag δv/K, drift during the 0.18 s close.
+Offline (`tests/test_track_runtime.py`, synthetic renders): 5 mm robot bias cancels to
+< 1 mm; with a 2 cm/s static velocity error the frozen forecast drifts δv·t while the
+wrist anchor stays < 1.5 mm. Offline Monte Carlo (400 episodes per speed, static σ 3 mm +
+2.03 mm rig offset, wrist 5.22 px at 0.2→0.1 m, 2 mm robot bias, wrist TRACK 6 frames
+before a 20-frame static blind; synthetic, not a gate): error at close, frozen static
+forecast median 7.0–7.6 / p95 14.4–15.0 mm (72–78 % within 10 mm) vs handoff anchor
+median 1.3–1.4 / p95 2.8–2.9 mm (100 % within 10 mm), flat over 0.1–1.0 m/s.
+Re-run after the 2026-12-20 cleanup (`tests/test_track_runtime.py` renders, 40 episodes,
+3 mm robot bias σ, 1 cm/s static velocity error σ, TCP-relative error over the last 10 align
+frames): anchor median 0.69 / p95 2.34 mm vs frozen static 16.5 / 32.3 mm; 40/40 reach a
+verdict ok; 0 static pushes while frozen. Launcher arm: `handoff`.
+
+**Logging (debug order: phase → freeze → wrist → align → verdict).** Per frame (H5 `trk_*`,
+code tables in meta `track` via `codes_meta()`):
+`handoff_phase` (`PHASE_CODES`: static_fit / frozen_wait_wrist / align / latched),
+`freeze_code` (`FREEZE_CODES`: why live or frozen this frame, e.g. `live_window_short`,
+`freeze_wrist_track`, `frozen_unfreeze_pending`), `freeze_age_s`, `unfreeze_count`,
+`fit_pushed` / `static_ignored` (frozen ⇒ 0 / 1: the no-static-after-freeze guarantee),
+`fit_*` (window, accepted, d², flags), `wrist_*` (state, reason code, pixel, gate, depth,
+`wrist_rel_x/y`, `wrist_meas_x/y` = ee + rel), `align_*` (hits, hit age, spread, correction
+before the clip, clipped, error now and one close time ahead), `anchor_code`,
+`verdict_code` (`VERDICT_CODES`: the first failing check), `finger_depth_m` vs
+`verdict_depth_thr_m`. Per episode (`track.summary`): freeze time / reason / window,
+unfreezes, `n_static_ignored`, `n_fit_push_frozen` (**must be 0**; eval logs an ERROR
+otherwise), align / clip counts, verdict-ok frames, phase / freeze / verdict histograms and a
+`timeline` of events (`first_wrist_hit`, `freeze`, `align_start`/`align_stop`,
+`first_verdict_ok`, `unfreeze`, each with its numbers; also on logger `foresight.track`).
+The eval close gate writes every held frame + the outcome (`hold` / `pass` / `timeout`)
+with the verdict inputs to `track.valid_close_log`, and one INFO line per handoff episode.
+Debug report: `tools/diag/wrist_track_error.py`.
+
+**Real-robot caveat.** The Z verdict reads the wrist depth at ~0.09–0.12 m; the D405 is
+unreliable in its last ~7 cm (`interfaces/grasp_height.py`). Fine in sim; on hardware
+check the depth at the pinch range or use `verdict_top_margin_m=None` (XY verdict only).
+
+### 4.4 Acceleration: not estimated (2026-12-20)
+
+Scenes move at constant velocity in a straight line (`sim/motion.py`), so the true
+acceleration is 0 and fitting one only adds noise. The noise is a hard floor
+(Cramér–Rao): no estimator (least squares, Kalman, network) beats it, because the second
+derivative of noisy positions amplifies noise ∝ σ / T². Constant-acceleration least
+squares, static point noise σ = 3 mm, 30 Hz (computed, `numpy`):
+
+| Window | σ_a | Extra error after 0.667 s (½ σ_a T²) | σ_v CV → CA |
+|---|---|---|---|
+| 10 frames (0.33 s) | 0.235 m/s² | 52 mm | 9.9 → 36.6 mm/s |
+| 15 frames (0.5 s) | 0.084 m/s² | 19 mm | 5.4 → 20.3 mm/s |
+| 20 frames | 0.041 m/s² | 9 mm | 3.5 → 13.4 mm/s |
+| 30 frames (1 s) | 0.015 m/s² | — | — |
+| 45 frames (1.5 s) | 0.005 m/s² | — | — |
+| 15 frames at 60 Hz (same 0.5 s → 30 points) | 0.059 m/s² | — | — |
+| 15 frames, σ = 1 mm | 0.028 m/s² | — | — |
+
+Levers, strongest first: a longer window (σ_a ∝ T^-2.5 at fixed rate), less pixel noise
+(∝ σ), a higher frame rate (∝ 1/√n at fixed T), a physics prior (fit one parameter, e.g.
+friction μ, instead of a free 2-D a). If the claim is ever extended to accelerating
+objects (TASKS 22): fit CV and CA and use CA only when |â| > 3 σ_a (model selection), so
+a = 0 pays no noise. With the §4.3 handoff the static forecast is only needed until the
+wrist takes over, which shortens the horizon over which an unmodelled a matters.
 
 ## 5. Measured so far
 
@@ -202,7 +296,7 @@ egg HSV init hit 1.67 % with the GT box. That is the pointing head's / re-point'
 | final frame before close, 10–15 frame CV fit (same points) | median 3.29 mm, p95 13.50 mm, vel p95 1.31 cm/s, 63/72 ≤ 10 mm; moving objects median 6.34 (Kalman) vs 2.82 mm (CV) | same |
 | egg | 15 egg episodes: HSV did not initialise | same |
 | pointing | multi-object 70.95 %; centre in target box 38.66 %; correct tracker init after snap 61.27 %; wrong-object init 18.56 %; egg HSV init hit 1.67 % with GT box | `runs/pointing/seen_v1/report.json` |
-| fuser Monte Carlo (synthetic, 300 runs, 0.2 m/s, static σ 4 mm, wrist σ 0.5 mm, static blind last 20 frames) | with wrist: final error median 0.28 mm, p95 0.62 mm, valid; without wrist: median 7.7 mm, p95 16.1 mm, coast 0.667 s, invalid; 3 mm static↔wrist calibration offset → 3 mm world error | parent, offline (not a gate) |
+| fuser Monte Carlo (fusion removed 2026-12-20; history) (synthetic, 300 runs, 0.2 m/s, static σ 4 mm, wrist σ 0.5 mm, static blind last 20 frames) | with wrist: final error median 0.28 mm, p95 0.62 mm, valid; without wrist: median 7.7 mm, p95 16.1 mm, coast 0.667 s, invalid; 3 mm static↔wrist calibration offset → 3 mm world error | parent, offline (not a gate) |
 
 ## 6. Gates
 

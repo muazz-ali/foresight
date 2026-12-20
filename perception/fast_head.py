@@ -269,7 +269,7 @@ class LearnedTracker:
     ``min_score``: below → ``track`` returns None (caller falls back). PLACEHOLDER: set it
       from ``m1_fast_head.py --report-confidence`` (``tau_keep95_good``).
     ``refresh_alpha`` > 0 enables template refresh: after ``refresh_k`` consecutive frames
-      with score ≥ ``refresh_score`` that the fuser ACCEPTED (``feedback(True)``), the
+      with score ≥ ``refresh_score`` that the CV fit ACCEPTED (``feedback(True)``), the
       template becomes (1 − α)·T + α·crop at the tracked uv. Default 0 = off (drift guard:
       never refresh from an unconfirmed frame, e.g. the hand entering the crop).
     """
@@ -364,7 +364,7 @@ class LearnedTracker:
         return uv, float(score)
 
     def feedback(self, accepted: bool) -> bool:
-        """Caller says whether the fuser accepted this frame's point. Returns True if refreshed."""
+        """Caller says whether the CV fit accepted this frame's point. Returns True if refreshed."""
         if self.refresh_alpha <= 0 or self.template is None:
             return False
         ok = bool(accepted) and np.isfinite(self.last_score) and self.last_score >= self.refresh_score

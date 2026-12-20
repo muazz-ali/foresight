@@ -1,4 +1,4 @@
-"""Isaac-free: wrist camera mount / tilt / pose / projection (interfaces/wrist_cam.py)."""
+"""Isaac-free: wrist camera mount / pose / projection (interfaces/wrist_cam.py). Fixed mount, no tilt."""
 
 from __future__ import annotations
 
@@ -15,18 +15,17 @@ from interfaces.wrist_cam import (
     DEFAULT_WRIST_POS_M,
     DEFAULT_WRIST_QUAT_WXYZ,
     WristMount,
-    apply_tilt_override,
     box_valid,
     edge_margin_px,
     mount_quat_wxyz,
+    pinch_depth_m,
+    pinch_uv,
     project_box,
     project_points,
-    quat_axis_angle,
     quat_mul,
     quat_opengl_to_opencv,
     quat_wxyz_to_rotmat,
     R_opengl_to_opencv,
-    tilt_axis_hand,
     visible_fraction,
     wrist_cam_pose_world,
     wrist_point_label,
@@ -34,7 +33,11 @@ from interfaces.wrist_cam import (
 
 MODE2_CFG = FORESIGHT_ROOT / "sim" / "mode2_cfg.yaml"
 DOWN_QUAT = np.array([0.0, 1.0, 0.0, 0.0])  # robot.init_pose quat: gripper pointing down
-PINCH_ANGLE_DEG = float(np.degrees(np.arctan2(0.065, 0.1034)))  # TCP angle below the axis
+
+
+def quat_axis_angle(axis, angle_rad) -> np.ndarray:
+    a = np.asarray(axis, dtype=np.float64) / np.linalg.norm(axis)
+    return np.r_[np.cos(0.5 * angle_rad), np.sin(0.5 * angle_rad) * a]
 
 
 def _old_wrist_cam_pose_from_ee(ee_pos, ee_quat_wxyz, tcp=None, wpos=None, wq=None):
@@ -63,14 +66,14 @@ def _down_yawed(yaw_rad: float) -> np.ndarray:
     return quat_mul(quat_axis_angle([0, 0, 1], yaw_rad), DOWN_QUAT)
 
 
-# ----------------------------------------------------------------------------- config / tilt 0
+# ----------------------------------------------------------------------------- config
 def test_from_cfg_matches_yaml_and_scene_numbers():
     cfg = load_yaml(MODE2_CFG)
     m = WristMount.from_cfg(cfg)
     assert (m.width, m.height) == (480, 360)
     assert m.fx == pytest.approx(240.0) and m.fy == pytest.approx(240.0)
     assert (m.cx, m.cy) == (240.0, 180.0)
-    assert m.tilt_deg == 0.0
+    assert not hasattr(m, "tilt_deg")
     np.testing.assert_array_equal(m.pos_m, cfg["wrist_camera"]["pos"])
     np.testing.assert_array_equal(m.tcp_offset_m, cfg["robot"]["tcp_offset"])
     assert (m.near_m, m.far_m) == (0.01, 2.0)
@@ -83,12 +86,38 @@ def test_from_cfg_matches_yaml_and_scene_numbers():
     assert gh.wrist_intrinsics(cfg) == (m.fx, m.cx, m.cy)
 
 
-def test_tilt_zero_quat_is_the_yaml_quat_bit_for_bit():
+def test_mount_quat_is_the_yaml_quat_bit_for_bit():
     m = WristMount.from_cfg(load_yaml(MODE2_CFG))
-    np.testing.assert_array_equal(mount_quat_wxyz(m), np.asarray(m.quat_wxyz))
+    q = mount_quat_wxyz(m)
+    np.testing.assert_array_equal(q, np.asarray(m.quat_wxyz))
+    q[0] = 9.0  # a copy: callers cannot corrupt the mount
+    assert m.quat_wxyz[0] != 9.0
 
 
-def test_tilt_zero_regression_vs_old_helper():
+def test_tilted_config_is_refused_zero_tilt_key_accepted():
+    """The tilt option was removed: an old yaml with tilt_deg != 0 must not silently change
+    the geometry; tilt_deg: 0 (old default) still loads."""
+    cfg = load_yaml(MODE2_CFG)
+    cfg["wrist_camera"]["tilt_deg"] = 25.0
+    with pytest.raises(ValueError, match="tilt option was removed"):
+        WristMount.from_cfg(cfg)
+    cfg["wrist_camera"]["tilt_deg"] = 0.0
+    assert WristMount.from_cfg(cfg).fx == pytest.approx(240.0)
+    assert "tilt_deg" not in load_yaml(MODE2_CFG)["wrist_camera"]
+
+
+def test_pinch_point_pixel_and_depth_constants():
+    """The handoff height verdict and the finger window depend on these two numbers."""
+    m = WristMount()
+    np.testing.assert_allclose(pinch_uv(m), [240.0, 180.0 + 240.0 * 0.065 / 0.1034], atol=1e-9)
+    assert pinch_depth_m(m) == pytest.approx(0.1034, abs=1e-12)
+    # The scene's finger depth window (sim.physics_grasp.gripper_depth_m defaults: rows 0.70–1.0,
+    # cols 0.40–0.60) contains the pinch point.
+    u, v = pinch_uv(m)
+    assert 0.70 * m.height <= v <= m.height and 0.40 * m.width <= u <= 0.60 * m.width
+
+
+def test_pose_regression_vs_old_helper():
     from interfaces.grasp_height import wrist_cam_pose_from_ee
 
     rng = np.random.default_rng(0)
@@ -112,7 +141,7 @@ def test_tilt_zero_regression_vs_old_helper():
     np.testing.assert_allclose(n[1], o[1], atol=1e-15)
 
 
-def test_down_pose_camera_height_and_tcp_pixel_at_tilt_zero():
+def test_down_pose_camera_height_and_tcp_pixel():
     """Hand down: cam 103.4 mm above the TCP, TCP at v = 180 + 240·0.065/0.1034 ≈ 331."""
     m = WristMount()
     ee = np.array([0.5, 0.0, 0.12])
@@ -124,64 +153,10 @@ def test_down_pose_camera_height_and_tcp_pixel_at_tilt_zero():
     assert uv[0, 1] == pytest.approx(180.0 + 240.0 * 0.065 / 0.1034)
 
 
-# ----------------------------------------------------------------------------- tilt direction
-@pytest.mark.parametrize("yaw_deg", [0.0, 37.0, -90.0, 160.0])
-@pytest.mark.parametrize("below_m", [0.0, 0.02])
-def test_tilt_moves_pinch_point_and_object_toward_centre_row(yaw_deg, below_m):
-    """PROOF of the tilt axis/sign: more tilt → TCP (and an object below it) → row cy."""
-    ee = np.array([0.55, -0.05, 0.10])
-    q = _down_yawed(np.deg2rad(yaw_deg))
-    target = ee - np.array([0.0, 0.0, below_m])
-    vs = []
-    # Up to 25° (below the 27.8°/32.2° angle at which these points sit on the axis).
-    for tilt in (0.0, 5.0, 10.0, 15.0, 20.0, 25.0):
-        m = WristMount(tilt_deg=tilt)
-        uv, d = project_points(target, wrist_cam_pose_world(ee, q, m), m)
-        assert d[0] > 0
-        assert uv[0, 0] == pytest.approx(240.0, abs=1e-6)  # stays on the centre column
-        vs.append(uv[0, 1])
-    vs = np.asarray(vs)
-    assert np.all(vs > 180.0)  # still below centre up to 25°
-    assert np.all(np.diff(vs) < 0)  # strictly toward the centre row
-    assert vs[0] > 300.0  # tilt 0 = low in the image (the 34 px margin problem)
-
-
-def test_tilt_equal_to_pinch_angle_centres_the_tcp():
-    ee = np.array([0.5, 0.1, 0.2])
-    m = WristMount(tilt_deg=PINCH_ANGLE_DEG)
-    uv, d = project_points(ee, wrist_cam_pose_world(ee, DOWN_QUAT, m), m)
-    np.testing.assert_allclose(uv[0], [240.0, 180.0], atol=1e-6)
-    assert d[0] == pytest.approx(np.hypot(0.065, 0.1034))
-
-
-def test_tilt_axis_is_minus_hand_y_and_camera_position_is_fixed():
-    m = WristMount(tilt_deg=25.0)
-    np.testing.assert_allclose(tilt_axis_hand(m), [0.0, -1.0, 0.0], atol=1e-12)
-    # Same as −tilt about the OpenGL camera +X (child frame).
-    q_cam = quat_mul(DEFAULT_WRIST_QUAT_WXYZ, quat_axis_angle([1, 0, 0], -np.deg2rad(25.0)))
-    np.testing.assert_allclose(quat_wxyz_to_rotmat(mount_quat_wxyz(m)), quat_wxyz_to_rotmat(q_cam), atol=1e-6)
-    # Look in hand = (−sin t, 0, cos t): toward −X_hand, where the TCP is from the camera.
-    look = -quat_wxyz_to_rotmat(mount_quat_wxyz(m))[:, 2]
-    t = np.deg2rad(25.0)
-    np.testing.assert_allclose(look, [-np.sin(t), 0.0, np.cos(t)], atol=1e-6)
-    ee = np.array([0.4, 0.0, 0.3])
-    p0 = wrist_cam_pose_world(ee, DOWN_QUAT, WristMount())[0]
-    np.testing.assert_allclose(wrist_cam_pose_world(ee, DOWN_QUAT, m)[0], p0, atol=1e-15)
-
-
-def test_apply_tilt_override():
-    cfg = load_yaml(MODE2_CFG)
-    apply_tilt_override(cfg, None)
-    assert cfg["wrist_camera"]["tilt_deg"] == 0.0
-    apply_tilt_override(cfg, 20)
-    assert WristMount.from_cfg(cfg).tilt_deg == 20.0
-
-
 # ----------------------------------------------------------------------------- projection
-@pytest.mark.parametrize("tilt", [0.0, 25.0])
-def test_point_on_optical_axis_hits_principal_point(tilt):
+def test_point_on_optical_axis_hits_principal_point():
     rng = np.random.default_rng(1)
-    m = WristMount(tilt_deg=tilt)
+    m = WristMount()
     for _ in range(10):
         pos, q = wrist_cam_pose_world(rng.uniform(-1, 1, 3), _rand_quat(rng), m)
         look = -quat_wxyz_to_rotmat(q)[:, 2]
@@ -193,7 +168,7 @@ def test_point_on_optical_axis_hits_principal_point(tilt):
 
 def test_round_trip_through_opencv_backprojection():
     rng = np.random.default_rng(2)
-    m = WristMount(tilt_deg=15.0)
+    m = WristMount()
     pos, q = wrist_cam_pose_world([0.5, 0.0, 0.25], _down_yawed(0.3), m)
     R_cv = R_opengl_to_opencv(quat_wxyz_to_rotmat(q))
     np.testing.assert_allclose(quat_wxyz_to_rotmat(quat_opengl_to_opencv(q)), R_cv, atol=1e-12)
@@ -220,7 +195,7 @@ def test_behind_camera_gives_nan_pixels_and_invalid_label():
 def test_box_matches_pinhole_camera_project_box():
     from perception.camera import PinholeCamera
 
-    m = WristMount(tilt_deg=20.0)
+    m = WristMount()
     pose = wrist_cam_pose_world([0.5, 0.05, 0.18], _down_yawed(0.5), m)
     cam = PinholeCamera(m.fx, m.fy, m.cx, m.cy, m.width, m.height, pose[0], quat_wxyz_to_rotmat(pose[1]))
     for c, size in (([0.5, 0.05, 0.03], [0.05, 0.04, 0.06]), ([0.53, 0.02, 0.02], [0.0, 0.0, 0.0])):
@@ -304,73 +279,26 @@ def test_calibration_meta_is_plain_json():
     from sim.collect import _calibration_meta
 
     cfg = load_yaml(MODE2_CFG)
-    apply_tilt_override(cfg, 15.0)
     meta = _calibration_meta(PinholeCamera.from_cfg(cfg), WristMount.from_cfg(cfg))
     back = json.loads(json.dumps(meta))
-    assert back["wrist_cam"]["tilt_deg"] == 15.0
+    assert "tilt_deg" not in back["wrist_cam"]
+    assert back["wrist_cam"]["mount_quat_wxyz"] == list(cfg["wrist_camera"]["quat_wxyz"])
     assert "OpenGL" in back["wrist_cam"]["quat_convention"]
     assert back["static_cam"]["fx"] == pytest.approx(240.0)
     assert len(back["static_cam"]["R_wc"]) == 3
     assert _calibration_meta(None, None) == {}
 
 
-def test_state_machine_depth_lift_uses_tilted_mount():
+def test_state_machine_depth_lift_uses_the_mount_quat():
     from sim.state_machine import PickPlaceStateMachine
 
     cfg = load_yaml(MODE2_CFG)
-    sm0 = PickPlaceStateMachine(cfg, dt=float(cfg["sim"]["dt"]))
-    np.testing.assert_array_equal(sm0._wrist_quat, cfg["wrist_camera"]["quat_wxyz"])
-    apply_tilt_override(cfg, 25.0)
     sm = PickPlaceStateMachine(cfg, dt=float(cfg["sim"]["dt"]))
-    np.testing.assert_allclose(sm._wrist_quat, mount_quat_wxyz(WristMount.from_cfg(cfg)))
-
-
-def test_wrist_pose_replay_diag_runs(tmp_path, monkeypatch, capsys):
-    """Synthetic episode: hand descends straight onto a still object, closes at row 8."""
-    import sys
-
-    from tools.diag import wrist_pose_replay as diag
-
-    T = 14
-    rows = np.arange(T)
-    obj = np.tile([0.5, 0.0, 0.03], (T, 1))
-    ee = obj + np.c_[np.zeros((T, 2)), np.clip(0.2 - 0.025 * rows, 0.0, None)]
-    with h5py.File(tmp_path / "ep.h5", "w") as f:
-        f["object_pos"], f["ee_pos"] = obj, ee
-        f["ee_quat"] = np.tile(DOWN_QUAT, (T, 1))
-        f["gripper"] = (rows < 8).astype(np.float64)
-        f["holding"] = (rows >= 10).astype(np.float64)
-        f["wrist_cam_z"] = np.full(T, 0.8)  # stale constant, like the old logs
-    (tmp_path / "ep.json").write_text(json.dumps({"success": True}))
-    out = tmp_path / "r.json"
-    monkeypatch.setattr(sys, "argv", ["x", "--input-dir", str(tmp_path), "--tilts", "0", "25", "--out", str(out)])
-    diag.main()
-    rep = json.loads(out.read_text())
-    assert rep["n_episodes"] == 1
-    t0, t25 = rep["tilts"]["0"], rep["tilts"]["25"]
-    assert t0["u_p50"] == pytest.approx(240.0)
-    assert t25["margin_px_p50"] > t0["margin_px_p50"]  # tilt buys bottom-edge margin
-    # Row L−1 = 7: TCP 25 mm above the centre → logged constant Z is far off.
-    assert rep["logged_wrist_cam_z_abs_err_mm_p50"] == pytest.approx(1000 * (0.8 - (0.055 + 0.1034)), abs=1e-6)
-    assert "episodes" in capsys.readouterr().out
+    np.testing.assert_array_equal(sm._wrist_quat, cfg["wrist_camera"]["quat_wxyz"])
+    np.testing.assert_array_equal(sm._wrist_quat, mount_quat_wxyz(WristMount.from_cfg(cfg)))
 
 
 def test_dataclass_replace_keeps_mount():
     m = WristMount.from_cfg(load_yaml(MODE2_CFG))
-    m2 = dataclasses.replace(m, tilt_deg=10.0)
-    assert m2.fx == m.fx and m2.tilt_deg == 10.0
-
-
-def test_finger_depth_window_follows_pinch_point():
-    import dataclasses
-
-    from interfaces.wrist_cam import WristMount, finger_depth_window, pinch_uv
-
-    m0 = WristMount()
-    assert finger_depth_window(m0) == ((0.70, 1.0), (0.40, 0.60))
-    assert abs(pinch_uv(m0)[1] - 331.0) < 1.0 and abs(pinch_uv(m0)[0] - 240.0) < 1e-6
-    m25 = dataclasses.replace(m0, tilt_deg=25.0)
-    rows, cols = finger_depth_window(m25)
-    v = pinch_uv(m25)[1] / m25.height
-    assert rows[0] < v < rows[1]  # the pinch point stays inside the moved window
-    assert cols == (0.40, 0.60)
+    m2 = dataclasses.replace(m, fx=200.0)
+    assert m2.cx == m.cx and m2.fx == 200.0 and m.fx == pytest.approx(240.0)

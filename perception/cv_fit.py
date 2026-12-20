@@ -1,43 +1,37 @@
-"""PIPELINE STAGE: dual-camera fusion (world XY points from any camera → p, v).
+"""PIPELINE STAGE: static-camera constant-velocity fit (world XY points → p, v).
 
 Why this file exists (DESIGN_V3 §2–3, evidence 2026-12-19, 72 episodes / 5 unseen houses):
-  * The hand blocks the static camera for a median 0.667 s (p95 0.715 s) right
-    before close; 72/72 episodes coasted past the Kalman ``max_coast_s`` at close.
-    A second camera on the wrist must keep supplying fresh points.
-  * On the same HSV points a 10–15 frame constant-velocity least-squares fit beat
-    ``CVKalman`` at the last frame before close (median 3.29 vs 5.08 mm, velocity
-    p95 1.31 vs 2.43 cm/s). So velocity comes from a **weighted CV fit on real
-    timestamps**, never an acceleration fit; Kalman stays as comparison/fallback.
+  On the same HSV points a 10–15 frame constant-velocity weighted least-squares fit beat
+  ``CVKalman`` at the last frame before close (median 3.29 vs 5.08 mm, velocity p95 1.31
+  vs 2.43 cm/s). So velocity comes from a **weighted CV fit on real timestamps**, never
+  an acceleration fit (DESIGN_V3 §4.4: at 30 Hz / σ 3 mm the acceleration is not
+  observable well enough to help). ``CVKalman`` runs beside it on the same accepted points
+  as a logged comparison only.
 
-Per control frame the caller hands ``DualCamFuser.push`` zero or more
-``Measurement``\\ s (static, wrist, anything), each with its own 2×2 world
-covariance (``measurement_cov`` builds it from pixel / calibration / pose /
-timing / plane-height terms). Steps:
+What feeds it (2026-12-20): ONLY static-camera points (HSV lift or the learned static
+tracker, one per frame). The wrist camera never feeds this fit: in the ``handoff`` mode
+(``control/track_runtime.py``) the fit is frozen when the wrist takes over and the wrist
+only aligns the gripper. The earlier parallel static + wrist fusion (same-instant merge,
+wrist hard cap, servo ``predict_rel``) was removed.
 
-  1. **Merge same instant first.** Points whose capture times differ by < 1 ms are
-     one observation of the same object state; they are combined in information
-     form (``merge_same_instant``) into ONE window point. Feeding them as two points
-     would (a) count one instant twice, halving the reported variance of the
-     velocity fit's time spread for free, and (b) treat errors as independent
-     although both cameras share the robot/scene timing and the same physical
-     instant (the object's true position is common to both). One merged point
-     carries exactly the information of that instant.
-  2. **Gate** every individual point, then the merged point, with Mahalanobis
-     d² = rᵀ S⁻¹ r against the CV prediction at the capture time, S = predicted
-     position cov + measurement cov (+ a small white-acceleration model-error
-     term, ``gate_accel_psd``, so long coasts widen the gate). Threshold χ²₂(99%)
-     = 9.21. Gating starts once the window holds ``min_frames`` points. Per-source
-     first so one bad camera never drags a good one into a rejected merge.
-     **Gating cannot fix a wrong-object initialisation**: once the window has
-     locked onto the wrong object, the right object is the "outlier". That is the
-     pointing / learned-tracker's job (re-point), not this filter's.
-  3. **Fit** p, v by weighted least squares over the newest ``max_frames``
-     accepted points (≥ ``min_frames`` for ``valid``), full 2×2 inverse-covariance
-     weights, real timestamps, known ``accel_prior`` subtracted (never estimated).
-     Covariance = (Hᵀ W H)⁻¹ propagated to ``t_now``.
+Per control frame the caller hands ``CVFit.push`` zero or one ``Measurement`` (a list
+for convenience), each with its own 2×2 world covariance (``measurement_cov``). Steps:
 
-Equations (per frame; θ = [p_x, p_y, v_x, v_y] at the reference time t_r = newest
-accepted point time, τ_i = t_i − t_r, z_i = point, C_i = its 2×2 covariance):
+  1. **Gate** the point with the Mahalanobis d² = rᵀ S⁻¹ r against the CV prediction at
+     its capture time, S = predicted position cov + measurement cov + a small
+     white-acceleration model-error term (``gate_accel_psd``: long coasts widen the
+     gate). Threshold χ²₂(99 %) = 9.21. Gating starts once the window holds
+     ``min_frames`` points. **Gating cannot fix a wrong-object initialisation**: once
+     the window has locked onto the wrong object, the right object is the "outlier".
+     That is the pointing / learned-tracker's job (re-point), not this filter's.
+  2. **Re-init** after ``reinit_after`` consecutive measured-but-rejected frames: the
+     object really moved (or the track was wrong) → restart from the newest point.
+  3. **Fit** p, v by weighted least squares over the newest ``max_frames`` accepted
+     points (≥ ``min_frames`` for ``valid``), full 2×2 inverse-covariance weights, real
+     timestamps, known ``accel_prior`` subtracted (never estimated).
+
+Equations (θ = [p_x, p_y, v_x, v_y] at the reference time t_r = newest accepted point
+time, τ_i = t_i − t_r, z_i = point, C_i = its 2×2 covariance):
 
   H_i = [I₂, τ_i I₂]  (2×4),   z̃_i = z_i − ½ a τ_i²
   N   = Σ H_iᵀ C_i⁻¹ H_i,      θ̂ = N⁻¹ Σ H_iᵀ C_i⁻¹ z̃_i,      P_r = N⁻¹
@@ -45,17 +39,15 @@ accepted point time, τ_i = t_i − t_r, z_i = point, C_i = its 2×2 covariance)
   x(t_now) = F θ̂ + [½ a Δ², a Δ],      P(t_now) = F P_r Fᵀ
   ⇒ Var p(t_now) = P_pp + Δ(P_pv + P_vp) + Δ² P_vv  (cross terms kept).
 
-Merge of k same-instant points:  Λ = Σ C_j⁻¹,  C = Λ⁻¹,  z = C Σ C_j⁻¹ z_j.
-
-Output is the frozen ``ObjectState`` (position, velocity, covariance, timestamp,
-valid). ``valid`` = window ≥ ``min_frames`` AND coast ≤ ``max_coast_s``; when
-invalid the CV prediction (with its grown covariance) is still returned.
+Output is a fresh ``ObjectState`` (position, velocity, covariance, timestamp, valid).
+``valid`` = window ≥ ``min_frames`` AND coast ≤ ``max_coast_s``; when invalid the CV
+prediction (with its grown covariance) is still returned.
 """
 
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -63,25 +55,31 @@ from interfaces.state import ObjectState
 from perception.kalman import CVKalman
 
 CHI2_2DOF_99 = 9.21  # χ²₂ 99% quantile: d² gate for a 2-D point
-MERGE_DT_S = 1e-3  # capture times closer than this are the same instant
+# Per-frame ``CVFit.last_flags`` bits (logged as ``trk_fit_flags``).
+FLAG_REINIT = 1  # window restarted from the newest measurement this frame
+FLAG_COAST = 2  # no point accepted this frame (prediction only)
+FLAG_INVALID = 4  # returned state is not valid (window short or coast too long)
+FLAG_REJECT = 8  # the point offered this frame was χ²-rejected
+FLAG_STALE = 16  # a point not newer than the window's newest was dropped (duplicate / out of order)
+FLAG_NONFINITE = 32  # a non-finite measurement was dropped
+FIT_FLAGS = {"reinit": FLAG_REINIT, "coast": FLAG_COAST, "invalid": FLAG_INVALID, "reject": FLAG_REJECT,
+             "stale": FLAG_STALE, "nonfinite": FLAG_NONFINITE}
 _COV_FLOOR = 1e-12  # m²: keeps a "perfect" measurement invertible
+_SAME_T_S = 1e-6  # a point at most this much newer than the newest window point is a duplicate
 
 
 # ----------------------------------------------------------------------------- data
-@dataclass
+@dataclass(eq=False)  # identity equality: the generated __eq__ would compare numpy arrays (ValueError)
 class Measurement:
     """One object centre on the table plane, from one camera, at one capture time.
 
     ``t``: capture time (s, same clock as ``t_now``). ``xy``: world XY (m).
     ``cov``: 2×2 world covariance (m²), e.g. from ``measurement_cov``.
-    ``source``: "static" | "wrist" | any label. ``confidence``: 0–1, informational
-    here (fold it into ``cov`` with ``measurement_cov(confidence=...)``).
-    ``rel_xy``: object − TCP in world XY measured directly by the wrist camera
-    (independent of the robot pose error); carried for a final correction, not
-    used by the fit. ``rel_cov``: optional 2×2 covariance of ``rel_xy`` (m²; the
-    wrist covariance WITHOUT the robot-pose term, see ``wrist_meas_cov(pose_sigma=0)``);
-    None → ``cov`` is used (conservative). ``tcp_vel_xy``: optional TCP XY velocity
-    (m/s) at capture, stored with the rel offset for ``DualCamFuser.predict_rel``.
+    ``source``: "static" | "wrist". ``confidence``: 0–1, informational (fold it into
+    ``cov`` with ``measurement_cov(confidence=...)``).
+    ``rel_xy``: wrist only — object − TCP in world XY from the hand chain alone
+    (``perception.wrist_measure.rel_offset``; a robot translation error cancels). The
+    handoff alignment uses it; ``CVFit`` never does.
     """
 
     t: float
@@ -90,8 +88,6 @@ class Measurement:
     source: str = "static"
     confidence: float = 1.0
     rel_xy: np.ndarray | None = None
-    rel_cov: np.ndarray | None = None
-    tcp_vel_xy: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         self.t = float(self.t)
@@ -102,12 +98,6 @@ class Measurement:
         self.confidence = float(self.confidence)
         if self.rel_xy is not None:
             self.rel_xy = np.asarray(self.rel_xy, dtype=np.float64).reshape(2)
-        if self.rel_cov is not None:
-            rc = np.asarray(self.rel_cov, dtype=np.float64)
-            rc = np.eye(2) * float(rc) if rc.ndim == 0 else rc.reshape(2, 2)
-            self.rel_cov = 0.5 * (rc + rc.T) + np.eye(2) * _COV_FLOOR
-        if self.tcp_vel_xy is not None:
-            self.tcp_vel_xy = np.asarray(self.tcp_vel_xy, dtype=np.float64).reshape(-1)[:2].copy()
 
     def ok(self) -> bool:
         return bool(np.isfinite(self.t) and np.all(np.isfinite(self.xy)) and np.all(np.isfinite(self.cov)))
@@ -115,12 +105,12 @@ class Measurement:
 
 @dataclass
 class _Point:
-    """One accepted (merged) window point."""
+    """One accepted window point."""
 
     t: float
     xy: np.ndarray
     cov: np.ndarray
-    sources: frozenset[str] = field(default_factory=frozenset)
+    source: str = "static"
 
 
 # ----------------------------------------------------------------------------- geometry
@@ -161,7 +151,7 @@ def pixel_jacobian_plane(
       ∂xy/∂u = (z₀ − c_z) (∂d_xy d_z − d_xy ∂d_z) / d_z²,  ∂d/∂u = R[:,0]/fx,
       ∂xy/∂v likewise with ∂d/∂v = −R[:,1]/fy,
       ∂xy/∂z₀ = d_xy / d_z  (ray slope: how far XY slides per metre of plane error).
-    Checked against central differences in ``tests/test_fusion.py``.
+    Checked against central differences in ``tests/test_cv_fit.py``.
     """
     c = np.asarray(cam_pos, dtype=np.float64).reshape(3)
     R = np.asarray(R_wc_gl, dtype=np.float64).reshape(3, 3)
@@ -228,23 +218,6 @@ def measurement_cov(
     return (total, terms) if return_terms else total
 
 
-def merge_same_instant(meas: list[Measurement]) -> tuple[float, np.ndarray, np.ndarray]:
-    """Information-form merge: (t, xy, cov) with Λ = Σ C⁻¹, xy = Λ⁻¹ Σ C⁻¹ z.
-
-    Time = information-weighted mean of the (≤ 1 ms apart) capture times.
-    """
-    info = np.zeros((2, 2))
-    vec = np.zeros(2)
-    tw = 0.0
-    for m in meas:
-        Ci = np.linalg.inv(m.cov)
-        info += Ci
-        vec += Ci @ m.xy
-        tw += float(np.trace(Ci)) * m.t
-    cov = np.linalg.inv(info)
-    return tw / float(np.trace(info)), cov @ vec, cov
-
-
 # ----------------------------------------------------------------------------- fit
 def _wls_cv(points: list[_Point], accel: np.ndarray, t_ref: float) -> tuple[np.ndarray, np.ndarray]:
     """Weighted CV fit, θ = [px, py, vx, vy] at ``t_ref`` and its 4×4 covariance N⁻¹."""
@@ -268,13 +241,13 @@ def _propagate(theta: np.ndarray, P: np.ndarray, dt: float, accel: np.ndarray) -
     return x, F @ P @ F.T
 
 
-# ----------------------------------------------------------------------------- fuser
-class DualCamFuser:
-    """Weighted CV least-squares fusion of static + wrist (+ any) camera points.
+# ----------------------------------------------------------------------------- fit object
+class CVFit:
+    """Weighted CV least-squares fit over the static camera's points.
 
     Call ``push(measurements, t_now)`` once per control frame (an empty list when
-    nothing was measured). Returns the frozen ``ObjectState`` at ``t_now`` (None
-    before the first accepted point). ``diag()`` gives flat floats for logging.
+    nothing was measured). Returns a fresh ``ObjectState`` at ``t_now`` (None before
+    the first accepted point). ``diag()`` gives flat floats for logging.
     """
 
     def __init__(
@@ -285,11 +258,9 @@ class DualCamFuser:
         max_coast_s: float = 0.30,
         gate_d2: float = CHI2_2DOF_99,
         reinit_after: int = 8,
-        reject_flag_k: int = 3,
         accel_prior: np.ndarray | None = None,
         gate_accel_psd: float = 0.02,
         init_vel_std: float = 0.3,
-        merge_dt: float = MERGE_DT_S,
         plane_z: float = 0.0,
         kalman_compare: bool = False,
         kalman_kwargs: dict | None = None,
@@ -304,14 +275,12 @@ class DualCamFuser:
         self.max_coast_s = float(max_coast_s)
         self.gate_d2 = float(gate_d2)
         self.reinit_after = int(reinit_after)
-        self.reject_flag_k = int(reject_flag_k)
         # Known acceleration (m/s², XY), subtracted before the fit; never estimated.
         self.accel_prior = np.zeros(2) if accel_prior is None else np.asarray(accel_prior, float).reshape(2)
         # Gate only: white-acceleration PSD (m²/s³) → model-error var q·Δ³/3 added to S.
         # 1 frame: ~0.15 mm σ; 0.67 s coast: ~4.5 cm σ. Not in the reported covariance.
         self.gate_accel_psd = float(gate_accel_psd)
         self.init_vel_std = float(init_vel_std)  # m/s: velocity doubt with a single point
-        self.merge_dt = float(merge_dt)
         self.plane_z = float(plane_z)
         self._kalman_on = bool(kalman_compare)
         self._kalman_kwargs = dict(kalman_kwargs or {})
@@ -324,19 +293,17 @@ class DualCamFuser:
             self.plane_z = float(plane_z)
         self._pts: list[_Point] = []
         self.t_now = float("nan")
-        self.n_accepted_by_source: dict[str, int] = {}  # frames in which the source had a point accepted
-        self.n_rejected_by_source: dict[str, int] = {}
-        self.consec_rejects: dict[str, int] = {}
-        self.last_rejects: dict[str, bool] = {}  # source rejected ≥ k in a row while another source agreed
-        self.last_sources: frozenset[str] = frozenset()
-        self.last_d2 = float("nan")  # largest d² gated this frame (nan: nothing gated)
-        self.last_gated = False  # at least one point rejected this frame
+        self.n_accepted = 0
+        self.n_rejected = 0
         self.n_reinit = 0
+        self.n_nonfinite = 0  # measurements dropped because t / xy / cov were not finite
+        self.n_stale = 0  # points not newer than the window's newest (duplicate / out of order)
+        self.last_n_offered = 0  # finite points offered this frame
+        self.last_sources: frozenset[str] = frozenset()  # sources of the points accepted this frame
+        self.last_d2 = float("nan")  # largest d² gated this frame (nan: nothing gated)
+        self.last_gated = False  # a point was rejected this frame
+        self.last_flags = 0  # FLAG_* bits of the newest push
         self._all_rej_frames = 0
-        self.last_rel_xy: np.ndarray | None = None
-        self.last_rel_t = float("nan")
-        self.last_rel_cov: np.ndarray | None = None
-        self.last_rel_tcp_vel: np.ndarray | None = None
         self._state: ObjectState | None = None
         self.kalman: CVKalman | None = CVKalman(**self._kalman_kwargs) if self._kalman_on else None
 
@@ -368,107 +335,69 @@ class DualCamFuser:
         r = xy - x[:2]
         return float(r @ np.linalg.solve(S, r))
 
-    # ------------------------------------------------------------------ window
-    def _insert(self, t: float, xy: np.ndarray, cov: np.ndarray, sources: frozenset[str]) -> None:
-        """Add a point in time order; same instant as a stored point → information merge."""
-        for i, p in enumerate(self._pts):
-            if abs(p.t - t) < self.merge_dt:
-                Ci, Cj = np.linalg.inv(p.cov), np.linalg.inv(cov)
-                C = np.linalg.inv(Ci + Cj)
-                self._pts[i] = _Point(p.t, C @ (Ci @ p.xy + Cj @ xy), C, p.sources | sources)
-                return
-        self._pts.append(_Point(float(t), xy.copy(), cov.copy(), sources))
-        self._pts.sort(key=lambda p: p.t)
-        del self._pts[: max(0, len(self._pts) - self.max_frames)]
-
-    @staticmethod
-    def _group(meas: list[Measurement], merge_dt: float) -> list[list[Measurement]]:
-        groups: list[list[Measurement]] = []
-        for m in sorted(meas, key=lambda m: m.t):
-            if groups and abs(m.t - groups[-1][0].t) < merge_dt:
-                groups[-1].append(m)
-            else:
-                groups.append([m])
-        return groups
-
     # ------------------------------------------------------------------ main
     def push(self, meas_list: list[Measurement] | None, t_now: float) -> ObjectState | None:
-        """Fold this frame's measurements in, return the state at ``t_now``."""
+        """Fold this frame's point(s) in (oldest first), return the state at ``t_now``."""
         t_now = float(t_now)
         self.t_now = t_now
-        meas = [m for m in (meas_list or []) if m.ok()]
-        groups = self._group(meas, self.merge_dt)
-        accepted_src: set[str] = set()
-        rejected_src: set[str] = set()
+        raw = list(meas_list or [])
+        meas = sorted((m for m in raw if m.ok()), key=lambda m: m.t)
+        n_bad = len(raw) - len(meas)
+        self.n_nonfinite += n_bad
+        self.last_n_offered = len(meas)
+        accepted: list[Measurement] = []
         d2_max = float("nan")
-        any_rejected = False
-        for g in groups:
+        any_rejected = stale = False
+        for m in meas:
+            if self._pts and m.t <= self._pts[-1].t + _SAME_T_S:
+                self.n_stale += 1  # a repeated / older capture is not new information
+                stale = True
+                continue
             if self.window_full:
-                keep = []
-                for m in g:
-                    d2 = self._d2(m.t, m.xy, m.cov)
-                    d2_max = d2 if not np.isfinite(d2_max) else max(d2_max, d2)
-                    if d2 <= self.gate_d2:
-                        keep.append(m)
-                    else:
-                        rejected_src.add(m.source)
-                if keep:
-                    t, xy, cov = merge_same_instant(keep)
-                    if len(keep) > 1 and self._d2(t, xy, cov) > self.gate_d2:
-                        # Each passed but the combination does not: keep the tightest one.
-                        keep = [min(keep, key=lambda m: np.trace(m.cov))]
-                        rejected_src.update(m.source for m in g if m not in keep)
-                        t, xy, cov = merge_same_instant(keep)
-                else:
+                d2 = self._d2(m.t, m.xy, m.cov)
+                d2_max = d2 if not np.isfinite(d2_max) else max(d2_max, d2)
+                if d2 > self.gate_d2:
                     any_rejected = True
+                    self.n_rejected += 1
                     continue
-            else:
-                keep = g
-                t, xy, cov = merge_same_instant(keep)
-            if len(keep) < len(g):
-                any_rejected = True
-            srcs = frozenset(m.source for m in keep)
-            self._insert(t, xy, cov, srcs)
-            accepted_src |= srcs
-            for m in keep:
-                if m.rel_xy is not None:
-                    self.last_rel_xy, self.last_rel_t = m.rel_xy.copy(), m.t
-                    self.last_rel_cov = (m.rel_cov if m.rel_cov is not None else m.cov).copy()
-                    self.last_rel_tcp_vel = None if m.tcp_vel_xy is None else m.tcp_vel_xy.copy()
-
-        # Bookkeeping: per-source counts and consecutive-reject flags.
-        for s in accepted_src:
-            self.n_accepted_by_source[s] = self.n_accepted_by_source.get(s, 0) + 1
-            self.consec_rejects[s] = 0
-            self.last_rejects[s] = False
-        for s in rejected_src - accepted_src:
-            self.n_rejected_by_source[s] = self.n_rejected_by_source.get(s, 0) + 1
-            self.consec_rejects[s] = self.consec_rejects.get(s, 0) + 1
-            others_agree = bool(accepted_src - {s})
-            if self.consec_rejects[s] >= self.reject_flag_k and others_agree:
-                self.last_rejects[s] = True
-        self.last_sources = frozenset(accepted_src)
+            self._pts.append(_Point(m.t, m.xy.copy(), m.cov.copy(), m.source))
+            del self._pts[: max(0, len(self._pts) - self.max_frames)]
+            accepted.append(m)
+        self.n_accepted += len(accepted)
+        self.last_sources = frozenset(m.source for m in accepted)
         self.last_d2 = d2_max
         self.last_gated = any_rejected
 
-        # Re-init: every point of `reinit_after` measured frames rejected → the object
-        # really moved (or the track is wrong); restart from the newest measurement.
-        if groups and not accepted_src:
+        # Re-init: every offered point of ``reinit_after`` measured frames rejected → the
+        # object really moved (or the track is wrong); restart from the newest point.
+        reinit = False
+        if any_rejected and not accepted:
             self._all_rej_frames += 1
             if self._all_rej_frames >= self.reinit_after:
-                g = groups[-1]
-                t, xy, cov = merge_same_instant(g)
-                self._pts = [_Point(t, xy, cov, frozenset(m.source for m in g))]
+                m = meas[-1]
+                self._pts = [_Point(m.t, m.xy.copy(), m.cov.copy(), m.source)]
+                accepted = [m]
                 self.n_reinit += 1
                 self._all_rej_frames = 0
-                self.last_sources = self._pts[0].sources
-        elif accepted_src:
+                self.last_sources = frozenset([m.source])
+                reinit = True
+        elif accepted:
             self._all_rej_frames = 0
 
         if self._kalman_on:
-            self._kalman_step(groups, t_now)
+            if reinit:  # the comparison filter restarts with the window
+                self.kalman = CVKalman(**self._kalman_kwargs)
+            self._kalman_step(accepted)
 
         self._state = self._make_state(t_now) if self._pts else None
+        flags = 0
+        flags |= FLAG_REINIT if reinit else 0
+        flags |= FLAG_COAST if not self.last_sources else 0
+        flags |= FLAG_INVALID if self._state is None or not self._state.valid else 0
+        flags |= FLAG_REJECT if any_rejected else 0
+        flags |= FLAG_STALE if stale else 0
+        flags |= FLAG_NONFINITE if n_bad else 0
+        self.last_flags = flags
         return self._state
 
     def _make_state(self, t_now: float) -> ObjectState:
@@ -485,17 +414,17 @@ class DualCamFuser:
             valid=self.window_full and self.coast_duration_s <= self.max_coast_s + 1e-9,  # float slack
         )
 
-    def _kalman_step(self, groups: list[list[Measurement]], t_now: float) -> None:
-        """Comparison only: feed each merged instant once to CVKalman (never read back)."""
+    def _kalman_step(self, points: list[Measurement]) -> None:
+        """Feed each ACCEPTED point once to the CVKalman comparison filter (log only).
+        Gated-out points never reach it; it restarts on a window re-init (see ``push``)."""
         kf = self.kalman
         assert kf is not None
-        for g in groups:
-            t, xy, cov = merge_same_instant(g)
-            if kf.started and t <= kf.t:
+        for m in points:
+            if kf.started and m.t <= kf.t:
                 continue
             if self._kalman_use_meas_cov:
-                kf.R = cov.copy()
-            kf.step(t, xy)
+                kf.R = m.cov.copy()
+            kf.step(m.t, m.xy)
 
     # ------------------------------------------------------------------ outputs
     @property
@@ -506,13 +435,18 @@ class DualCamFuser:
         return max(self.t_now - self._pts[-1].t, 0.0)
 
     @property
+    def last_point_t(self) -> float:
+        """Capture time of the newest accepted point (nan before any)."""
+        return self._pts[-1].t if self._pts else float("nan")
+
+    @property
     def state(self) -> ObjectState | None:
         return self._state
 
     def kalman_state(self, keep_velocity: bool = True) -> ObjectState | None:
         """CVKalman (comparison) state predicted to ``t_now`` on a copy; the filter
-        itself only ever steps at measurement times, so capture latency never makes
-        it skip points. ``keep_velocity`` as in ``CVKalman.step`` (hand-gated coast)."""
+        itself only ever steps at measurement times. ``keep_velocity`` as in
+        ``CVKalman.step`` (hand-gated coast)."""
         if self.kalman is None or not self.kalman.started:
             return None
         kf = self.kalman
@@ -520,42 +454,6 @@ class DualCamFuser:
             kf = copy.deepcopy(kf)
             kf.step(self.t_now, None, keep_velocity=keep_velocity)
         return kf.state(self.plane_z)
-
-    def predict_rel(self, t: float, v_tcp_xy=None) -> tuple[np.ndarray, np.ndarray] | None:
-        """Object − TCP offset (world XY) predicted from the newest accepted ``rel_xy``.
-
-          rel(t) = rel_last + (v̂_obj − v_tcp) · (t − t_rel)
-          Cov    = rel_cov + (t − t_rel)² · Cov(v̂_obj)
-
-        v̂_obj and Cov(v̂) = the fused CV state at ``t_now``; ``v_tcp_xy`` = TCP XY
-        velocity (m/s) over [t_rel, t]; None → the one stored with the measurement
-        (else 0). The TCP velocity is treated as exact (proprio). None when no rel
-        offset was ever accepted or there is no state. ``t`` before ``t_rel`` is
-        allowed (negative lead).
-        """
-        if self.last_rel_xy is None or self._state is None:
-            return None
-        st = self._state
-        v_obj = np.asarray(st.velocity, np.float64)[:2]
-        if v_tcp_xy is not None:
-            v_tcp = np.asarray(v_tcp_xy, np.float64).reshape(-1)[:2]
-        elif self.last_rel_tcp_vel is not None:
-            v_tcp = self.last_rel_tcp_vel
-        else:
-            v_tcp = np.zeros(2)
-        dt = float(t) - float(self.last_rel_t)
-        rel = self.last_rel_xy + (v_obj - v_tcp) * dt
-        Pv = np.asarray(st.covariance, np.float64)[np.ix_([3, 4], [3, 4])]
-        base = self.last_rel_cov if self.last_rel_cov is not None else np.zeros((2, 2))
-        return rel, base + dt * dt * Pv
-
-    def window_sources(self) -> dict[str, int]:
-        """How many window points each source contributed to (merged points count for both)."""
-        out: dict[str, int] = {}
-        for p in self._pts:
-            for s in p.sources:
-                out[s] = out.get(s, 0) + 1
-        return out
 
     def diag(self) -> dict[str, float]:
         """Flat floats for per-frame logging."""
@@ -568,32 +466,23 @@ class DualCamFuser:
             sv = float(np.sqrt(max(np.linalg.eigvalsh(Pv).max(), 0.0))) * 1e2
         else:
             sp = sv = nan
-        ws = self.window_sources()
         d = {
             "coast_duration_s": float(self.coast_duration_s),
-            "n_static": float(ws.get("static", 0)),
-            "n_wrist": float(ws.get("wrist", 0)),
             "n_window": float(len(self._pts)),
-            "n_acc_static": float(self.n_accepted_by_source.get("static", 0)),
-            "n_acc_wrist": float(self.n_accepted_by_source.get("wrist", 0)),
-            "src_static_now": float("static" in self.last_sources),
-            "src_wrist_now": float("wrist" in self.last_sources),
+            "n_accepted": float(self.n_accepted),
+            "n_rejected": float(self.n_rejected),
             "sigma_pos_mm": sp,
             "sigma_vel_cms": sv,
             "last_d2": float(self.last_d2),
             "last_gated": float(self.last_gated),
-            "flag_static": float(self.last_rejects.get("static", False)),
-            "flag_wrist": float(self.last_rejects.get("wrist", False)),
             "n_reinit": float(self.n_reinit),
             "valid": float(bool(st is not None and st.valid)),
+            "flags": float(self.last_flags),
+            "n_nonfinite": float(self.n_nonfinite),
+            "n_stale": float(self.n_stale),
         }
         ks = self.kalman_state()
         if ks is not None:
-            d.update(
-                kf_x=float(ks.position[0]),
-                kf_y=float(ks.position[1]),
-                kf_vx=float(ks.velocity[0]),
-                kf_vy=float(ks.velocity[1]),
-                kf_valid=float(ks.valid),
-            )
+            d.update(kf_x=float(ks.position[0]), kf_y=float(ks.position[1]), kf_vx=float(ks.velocity[0]),
+                     kf_vy=float(ks.velocity[1]), kf_valid=float(ks.valid))
         return d

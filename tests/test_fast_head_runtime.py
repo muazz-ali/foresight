@@ -239,7 +239,7 @@ def ckpt(tmp_path):
 
 
 def learned_rt(ckpt, script, **kw):
-    cfg = TrackConfig(mode="fusion", static_tracker="learned", fast_head_ckpt=ckpt, **kw)
+    cfg = TrackConfig(mode="cv", static_tracker="learned", fast_head_ckpt=ckpt, **kw)
     stub = StubLearned(script)
     rt = TrackRuntime(cfg, static_tracker=stub)
     img = np.zeros((360, 480, 3), np.uint8)
@@ -261,8 +261,8 @@ def test_learned_static_point_used_and_logged(ckpt):
     assert set(out.log) == set(LOG_KEYS)
     assert out.log["static_src"] == STATIC_SRC_CODES["learned"] and out.log["static_conf"] == pytest.approx(0.8)
     assert out.log["learned_score"] == pytest.approx(0.8)
-    np.testing.assert_allclose(rt.fuser._pts[-1].xy, CAM.lift(uv, PLANE_Z), atol=1e-9)
-    np.testing.assert_allclose(rt.fuser._pts[-1].xy, p[:2] + [0.004, 0.0], atol=1e-6)
+    np.testing.assert_allclose(rt.fit._pts[-1].xy, CAM.lift(uv, PLANE_Z), atol=1e-9)
+    np.testing.assert_allclose(rt.fit._pts[-1].xy, p[:2] + [0.004, 0.0], atol=1e-6)
     assert stub.feedbacks == [True]
     # Confidence folded into the covariance: lower score → larger pixel term.
     m_hi = learned_static_measurement(CAM, uv, 0.9, PLANE_Z, 0.0, rt.cfg.learned_noise)
@@ -277,13 +277,13 @@ def test_fallback_to_hsv_then_none(ckpt):
     out = rt.step(0.0, img, None, est, np.array([0.5, 0.0, 0.3]), DOWN)
     assert out.log["static_src"] == STATIC_SRC_CODES["hsv"] and out.log["static_conf"] == 1.0
     assert out.log["learned_score"] == pytest.approx(0.05)
-    np.testing.assert_allclose(rt.fuser._pts[-1].xy, p0[:2], atol=1e-9)
+    np.testing.assert_allclose(rt.fit._pts[-1].xy, p0[:2], atol=1e-9)
     est.blind(gated=False)
     out = rt.step(H, img, None, est, np.array([0.5, 0.0, 0.3]), DOWN)
     assert out.log["static_src"] == STATIC_SRC_CODES["none"] and out.log["static_meas_valid"] == 0.0
     s = rt.episode_summary()
     assert (s["n_static_learned"], s["n_static_hsv"], s["static_tracker"]) == (0, 1, "learned")
-    # Crop centre: the fused state predicted to t (here the single HSV point), projected.
+    # Crop centre: the CV-fit state predicted to t (here the single HSV point), projected.
     np.testing.assert_allclose(stub.preds[1], CAM.project(p0), atol=1e-6)
 
 
@@ -330,7 +330,7 @@ def test_repoint_fires_after_n_misses_only_when_not_gated(ckpt):
 
 
 def test_failed_seed_is_repaired_by_repoint(ckpt):
-    cfg = TrackConfig(mode="fusion", static_tracker="learned", fast_head_ckpt=ckpt, repoint_after=2)
+    cfg = TrackConfig(mode="cv", static_tracker="learned", fast_head_ckpt=ckpt, repoint_after=2)
     stub = StubLearned(start_ok=False)
     rt = TrackRuntime(cfg, static_tracker=stub)
     img = np.zeros((360, 480, 3), np.uint8)
@@ -357,19 +357,19 @@ def test_config_validation_learned(ckpt, tmp_path):
     assert TrackConfig().static_tracker == "hsv" and TrackConfig().fast_head_ckpt is None
     assert TrackConfig().repoint_after == 15 and not TrackConfig().uses_learned
     bad = [
-        dict(mode="fusion", static_tracker="learned"),  # no ckpt
-        dict(mode="fusion", static_tracker="learned", fast_head_ckpt=str(tmp_path / "missing.pt")),
-        dict(mode="kalman", static_tracker="learned", fast_head_ckpt=ckpt),  # learned feeds the fuser
-        dict(mode="fusion", static_tracker="cnn"),
-        dict(mode="fusion", wrist=True, wrist_tracker="learned"),  # wrist learned, no ckpt
-        dict(mode="fusion", static_tracker="learned", fast_head_ckpt=ckpt, repoint_after=0),
+        dict(mode="cv", static_tracker="learned"),  # no ckpt
+        dict(mode="cv", static_tracker="learned", fast_head_ckpt=str(tmp_path / "missing.pt")),
+        dict(mode="kalman", static_tracker="learned", fast_head_ckpt=ckpt),  # learned feeds the CV fit
+        dict(mode="cv", static_tracker="cnn"),
+        dict(mode="handoff", wrist=True, wrist_tracker="learned"),  # wrist learned, no ckpt
+        dict(mode="cv", static_tracker="learned", fast_head_ckpt=ckpt, repoint_after=0),
     ]
     for kw in bad:
         with pytest.raises(ValueError):
             TrackConfig(**kw).validate()
-    TrackConfig(mode="fusion", wrist=False, wrist_tracker="learned").validate()  # wrist off: unused
-    TrackConfig(mode="fusion", static_tracker="learned", fast_head_ckpt=ckpt).validate()
-    meta = TrackConfig(mode="fusion", static_tracker="learned", fast_head_ckpt=ckpt).to_meta()
+    TrackConfig(mode="cv", wrist=False, wrist_tracker="learned").validate()  # wrist off: unused
+    TrackConfig(mode="cv", static_tracker="learned", fast_head_ckpt=ckpt).validate()
+    meta = TrackConfig(mode="cv", static_tracker="learned", fast_head_ckpt=ckpt).to_meta()
     assert meta["static_src_codes"] == STATIC_SRC_CODES and meta["fast_head_ckpt"] == ckpt
 
 
@@ -387,13 +387,13 @@ def test_wrist_learned_ref_from_static_box(ckpt):
     from test_track_runtime import mount
 
     stub_w = LearnedTracker(disk_net, size=S)
-    cfg = TrackConfig(mode="fusion", wrist=True, wrist_tracker="learned", fast_head_ckpt=ckpt)
+    cfg = TrackConfig(mode="handoff", wrist=True, wrist_tracker="learned", fast_head_ckpt=ckpt)
     rt = TrackRuntime(cfg, mount=mount(), tracker=stub_w)
     assert rt.wrist_learned is stub_w and rt.static_learned is None and rt.handoff.tracker is stub_w
     img = disk_image(100, 100, 12)
     rt.seed(img, np.array([100.0, 100.0, 11.0, 14.0]), PLANE_Z, 0.02)
     assert stub_w.ref_r_px == 11.0 and stub_w.template is None  # no wrist template from the static image
-    rt2 = TrackRuntime(TrackConfig(mode="fusion", wrist=True, wrist_tracker="learned", fast_head_ckpt=ckpt,
+    rt2 = TrackRuntime(TrackConfig(mode="handoff", wrist=True, wrist_tracker="learned", fast_head_ckpt=ckpt,
                                    wrist_ref_r_px=7.5), mount=mount(), tracker=LearnedTracker(disk_net, size=S))
     rt2.seed(img, np.array([100.0, 100.0, 11.0, 14.0]), PLANE_Z, 0.02)
     assert rt2.wrist_learned.ref_r_px == 7.5
@@ -424,10 +424,10 @@ def test_eval_flags_default_off_and_config_from_args(ckpt):
     A = lambda **k: types.SimpleNamespace(**k)  # noqa: E731
     cfg = f(A())
     assert (cfg.mode, cfg.static_tracker, cfg.fast_head_ckpt) == ("kalman", "hsv", None)
-    cfg = f(A(track_mode="fusion", static_tracker="learned", fast_head_ckpt=ckpt, repoint_after=9))
+    cfg = f(A(track_mode="cv", static_tracker="learned", fast_head_ckpt=ckpt, repoint_after=9))
     assert (cfg.static_tracker, cfg.fast_head_ckpt, cfg.repoint_after) == ("learned", ckpt, 9)
     with pytest.raises(ValueError):
-        f(A(track_mode="fusion", static_tracker="learned"))
+        f(A(track_mode="cv", static_tracker="learned"))
     # Runtime gets the static frame + the pointing head for the re-point hook.
     assert "float(t_cap), static_rgb, None if wrist is None else _rgb_frame(wrist)" in src
     assert "point_fn=point_fn)" in src and "return snap_to_blob(static_rgb, box)" in src
@@ -436,7 +436,7 @@ def test_eval_flags_default_off_and_config_from_args(ckpt):
 def test_ablation_launcher_learned_arms():
     sh = (ROOT / "eval" / "launch_tracking_ablation.sh").read_text()
     assert "learned_cv) TRK=(--static-tracker learned" in sh
-    assert "dual_learned_cv) TRK=(--static-tracker learned --wrist-tracker learned" in sh
+    assert "learned_handoff) TRK=(--static-tracker learned --wrist-tracker learned" in sh
     assert 'skip $arm: set FAST_HEAD_CKPT' in sh
 
 

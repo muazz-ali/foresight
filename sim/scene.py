@@ -1030,9 +1030,8 @@ class Phase0Scene:
         # Wrist cam is parented to the hand prim, so it moves with the arm.
         wrist = _require(self.cfg, "wrist_camera")
         wrist_pos = tuple(float(x) for x in wrist["pos"])
-        # Spawn rot = yaml quat ⊗ inward tilt, from the same helper the logs/labels
-        # use (interfaces/wrist_cam.py), so the rendered view matches the math.
-        # tilt_deg 0 → the yaml quat unchanged.
+        # Spawn rot from the same helper the logs / labels / expert use
+        # (interfaces/wrist_cam.py mount_quat_wxyz = yaml quat), so the view matches the math.
         from interfaces.wrist_cam import WristMount, mount_quat_wxyz
 
         self.wrist_mount = WristMount.from_cfg(self.cfg)
@@ -1060,9 +1059,9 @@ class Phase0Scene:
             )
         )
         logger.info(
-            "Wrist camera on the hand (%s), tilt %.1f deg.",
+            "Wrist camera on the hand (%s), mount quat %s (fixed, no tilt).",
             ",".join(wrist["data_types"]),
-            float(self.wrist_mount.tilt_deg),
+            wrist_quat_wxyz,
         )
 
     def _make_rigid(
@@ -1975,15 +1974,9 @@ class Phase0Scene:
     def get_wrist_depth_m(self) -> float:
         """Nearest thing between the fingertips in the wrist view (m). NaN = no reading.
 
-        The finger window follows the pinch point when the mount is tilted
-        (``interfaces.wrist_cam.finger_depth_window``; unchanged at tilt 0)."""
-        from interfaces.wrist_cam import finger_depth_window
-
-        mount = getattr(self, "wrist_mount", None)
-        if mount is None:
-            return gripper_depth_m(self.get_wrist_depth())
-        rows, cols = finger_depth_window(mount)
-        return gripper_depth_m(self.get_wrist_depth(), rows=rows, cols=cols)
+        Sensor reading (rendered wrist depth image, ``gripper_depth_m`` default window
+        around the pinch point), never object truth: the handoff close verdict reads it."""
+        return gripper_depth_m(self.get_wrist_depth())
 
     def get_wrist_cam_pose(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Isaac's cached wrist camera pose: (position xyz, quat wxyz world conv.), or None.

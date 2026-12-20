@@ -29,6 +29,8 @@ ALLOWLIST = {
     "table_height",
     # Latch sample cap (memory bound, not an experiment knob).
     "max_samples",
+    # Removed wrist tilt option (2026-12-20): read only so an old yaml with tilt_deg != 0 is refused.
+    "tilt_deg",
 }
 
 

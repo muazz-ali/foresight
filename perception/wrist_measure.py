@@ -3,9 +3,11 @@
 Why this file exists (evidence 2026-12-19):
   The hand covers the object in the static camera for the last ~0.67 s before
   close (median 20 frames). The wrist camera sees it then at ~0.3–0.8 mm/px. This
-  file turns wrist pixels into ``perception.fusion.Measurement``\\ s (source
-  "wrist") so ``DualCamFuser`` keeps getting fresh points, and it also gives the
-  DIRECT object − pinch offset ``rel_xy`` for a final grasp correction.
+  file turns wrist pixels into ``perception.cv_fit.Measurement``\\ s (source "wrist")
+  whose ``rel_xy`` = the DIRECT object − TCP offset (hand chain only). The tracking
+  runtime's ``handoff`` mode (``control/track_runtime.py``) uses that offset for the
+  final alignment and the close verdict ONLY; wrist points are never fed into the
+  static CV fit (the parallel static+wrist fusion was removed 2026-12-20).
 
 Layout (pure numpy core, fully tested without cv2 / Isaac):
   * geometry   ``predict_in_wrist``, ``scale_px``, ``lift_wrist``, ``rel_offset``,
@@ -44,7 +46,7 @@ from interfaces.wrist_cam import (
     quat_wxyz_to_rotmat,
     wrist_cam_pose_world,
 )
-from perception.fusion import Measurement, lift_plane, measurement_cov, pixel_jacobian_plane
+from perception.cv_fit import Measurement, lift_plane, measurement_cov, pixel_jacobian_plane
 
 # Franka fingers in the TCP frame (m): copy of ``perception.estimator.HAND_BOXES_M[0]``
 # (+z flange → fingertips, fingers open along y). Copied, not imported, because
@@ -84,7 +86,7 @@ def scale_px(radius_m: float, depth_m: float, mount: WristMount) -> float:
 
 
 def lift_wrist(uv, plane_z: float, ee_pos, ee_quat_wxyz, mount: WristMount) -> np.ndarray:
-    """Wrist pixel → world XY where its ray meets z = ``plane_z`` (``fusion.lift_plane``).
+    """Wrist pixel → world XY where its ray meets z = ``plane_z`` (``cv_fit.lift_plane``).
 
     The camera pose comes from the robot (TCP pose + mount), so a robot pose error
     moves this point 1:1. Use ``rel_offset`` for the pose-free object − pinch offset.
@@ -145,6 +147,9 @@ class WristNoise:
       centroid_dz_m (m) height above the object centre at which the blob centroid is
                    lifted (top face seen from above: > 0). Fit by least squares of
                    lift(uv_tracked, plane_z + dz) vs object xy on held-out episodes.
+      ONLY ONE of uv_bias_px / centroid_dz_m is applied (both correct the same shift of
+      the blob centre vs the object centre): uv_bias_px when it is non-zero (measured,
+      noise file), else centroid_dz_m. See ``lift_corrections``.
       pose_sigma   (m) robot TCP position error (sim ≈ 0; hardware: encoder/kinematics).
       calib_sigma  (m on the table) mount/intrinsic error: residual of lift(point_box_wrist)
                    vs object xy with the reconstructed pose, per tilt.
@@ -159,6 +164,14 @@ class WristNoise:
     z_sigma: float = 0.003
     uv_bias_px: tuple[float, float] = (0.0, 0.0)
     centroid_dz_m: float = 0.0
+
+    def lift_corrections(self) -> tuple[np.ndarray, float]:
+        """``(uv_bias_px, dz_m)`` actually applied before lifting: the uv bias when it is
+        non-zero (then dz = 0, no double correction), else the centroid height dz."""
+        b = np.asarray(self.uv_bias_px, np.float64).reshape(2)
+        if np.any(b != 0.0):
+            return b, 0.0
+        return np.zeros(2), float(self.centroid_dz_m)
 
 
 def wrist_meas_cov(
@@ -177,7 +190,7 @@ def wrist_meas_cov(
     z_sigma: float = 0.003,
     return_terms: bool = False,
 ):
-    """2×2 world covariance (m²) of one wrist point via ``fusion.measurement_cov``.
+    """2×2 world covariance (m²) of one wrist point via ``cv_fit.measurement_cov``.
 
     pixel = J σ² Jᵀ / conf² with J = ``pixel_jacobian_plane`` (≈ depth/fx · I for a
     straight-down view at the principal point), robot = pose_sigma² I, calib,
@@ -367,15 +380,22 @@ def box_visible_fraction(box, mask: np.ndarray, *, image_shape: tuple[int, int] 
     if b.size < 4 or not np.all(np.isfinite(b[:4])):
         return float("nan")
     h, w = image_shape if image_shape is not None else mask.shape[:2]
+    if mask is not None and tuple(mask.shape[:2]) != (int(h), int(w)):
+        raise ValueError(f"mask shape {mask.shape[:2]} != image shape {(h, w)}")
     u0, u1 = int(np.ceil(b[0] - b[2])), int(np.floor(b[0] + b[2]))
     v0, v1 = int(np.ceil(b[1] - b[3])), int(np.floor(b[1] + b[3]))
     if u1 < u0 or v1 < v0:
         return float("nan")
-    # Huge / exploded boxes count as not visible (do not allocate the grid).
-    if (u1 - u0) > _MAX_GRID_SPAN or (v1 - v0) > _MAX_GRID_SPAN:
+    # Exact, with memory bounded by the image: count visible pixels in box ∩ image and
+    # divide by the full box area (box pixels outside the image are not visible). No grid
+    # over the whole box, so an exploded box (lost track, depth → 0) cannot OOM.
+    total = float(u1 - u0 + 1) * float(v1 - v0 + 1)
+    cu0, cu1, cv0, cv1 = max(u0, 0), min(u1, w - 1), max(v0, 0), min(v1, h - 1)
+    if cu1 < cu0 or cv1 < cv0:
         return 0.0
-    _, _, vis = _visible_grid(h, w, mask, u0, u1, v0, v1)
-    return float(vis.mean()) if vis.size else float("nan")
+    n_in = float(cu1 - cu0 + 1) * float(cv1 - cv0 + 1)
+    n_masked = float(mask[cv0 : cv1 + 1, cu0 : cu1 + 1].sum()) if mask is not None else 0.0
+    return (n_in - n_masked) / total
 
 
 def _disk_visible(uv, r: float, h: int, w: int, mask: np.ndarray | None):
@@ -543,6 +563,7 @@ class NumpyColourTracker:
         self.refine_iters = int(refine_iters)
         self.mode: str | None = None
         self.hue_ref = self.v_ref = float("nan")
+        self.last_area = float("nan")  # matched pixels of the last track call (logging)
 
     def _match(self, hsv: np.ndarray) -> np.ndarray:
         h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
@@ -593,6 +614,7 @@ class NumpyColourTracker:
                 return None
             c = np.array([pu[near].mean(), pv[near].mean()])
         n = float(((pu - c[0]) ** 2 + (pv - c[1]) ** 2 <= rr * rr).sum())
+        self.last_area = n
         vis_c = disk_visible_fraction(c, r, mask, (hgt, wid))
         expected = np.pi * r * r * max(vis_c, 1e-3)
         a = n / expected
@@ -620,7 +642,11 @@ class WristBlobTracker:
     * Scale: the object grows as the hand descends (depth halves → area ×4), which
       ``BlobTracker.step``'s fixed ``MAX_AREA_GROWTH × ref_area`` would reject, so
       ``track`` calls ``BlobTracker._nearest`` (private API) with the area bound
-      rescaled by (r_px / r_px at start)². score = min(a, 1/a), a = area / scaled ref.
+      rescaled by (r_px / r_px at start)².
+    * Score: a = area / (π r_px² · visible_fraction), the disk the tracker can actually see
+      (finger mask + image edges at the found centre); score = min(a, 1/a). Normalising by
+      the visible disk keeps a half-hidden object at score ≈ 1, so the handoff confidence
+      score × visible_fraction counts the visibility ONCE (was ≈ vis²).
     """
 
     def __init__(self, gate_k: float = 1.5, gate_min_px: float = 15.0) -> None:
@@ -630,6 +656,7 @@ class WristBlobTracker:
         self.bt = _track.BlobTracker(gate_px=gate_min_px)
         self.gate_k, self.gate_min_px = float(gate_k), float(gate_min_px)
         self._r0 = float("nan")
+        self.last_area = float("nan")
 
     def start(self, rgb, uv, r_px, mask) -> bool:
         self.bt.gate_px = max(self.gate_min_px, self.gate_k * float(r_px))  # start gate scales too
@@ -652,10 +679,16 @@ class WristBlobTracker:
             area_range=(0.0, self._track_mod.MAX_AREA_GROWTH * ref),
         )
         if hit is None:
+            self.last_area = float("nan")
             return None
         uv, area = hit
-        a = float(area) / max(ref, 1e-9)
-        return np.asarray(uv, np.float64), float(min(a, 1.0 / a)) if a > 0 else 0.0
+        uv = np.asarray(uv, np.float64)
+        self.last_area = float(area)
+        shape = np.asarray(rgb).shape[:2]
+        vis = disk_visible_fraction(uv, float(r_px), mask, shape)
+        expected = np.pi * float(r_px) ** 2 * max(vis if np.isfinite(vis) else 0.0, 1e-3)
+        a = float(area) / expected
+        return uv, float(min(a, 1.0 / a)) if a > 0 else 0.0
 
 
 # ============================================================================ handoff
@@ -678,10 +711,11 @@ class HandoffParams:
     require_identity: bool = True  # no seed_identity → never initialise
     confirm_frames: int = 2  # consecutive agreeing frames before TRACK (wrong-object guard; costs 1 frame)
     gate_min_px: float = 12.0  # |uv − uv_pred| gate = max(min, k·r_px) + σ_k·σ_pred_px
-    gate_r_k: float = 1.0
+    gate_r_k: float = 0.5  # was 1.0: points one blob radius off passed (2026-12-20 review)
     gate_sigma_k: float = 3.0
     gate_max_px: float = 150.0
     truncation_correct: bool = True  # see correct_truncated_centroid
+    min_conf: float = 0.3  # no measurement below this confidence (score × visible fraction): "low_conf"
 
 
 @dataclass
@@ -693,14 +727,17 @@ class WristResult:
     margin_px: float
     visible_fraction: float
     reason: str
-    uv: np.ndarray | None = None
+    uv: np.ndarray | None = None  # after truncation correction (when measured), before uv_bias
     uv_pred: np.ndarray | None = None
     depth_m: float = float("nan")
     gap_m: float = float("nan")
     r_px: float = float("nan")
     score: float = float("nan")
     id_score: float = float("nan")
-    rel_cov: np.ndarray | None = None
+    uv_raw: np.ndarray | None = None  # tracker centre as returned (before truncation correction / bias)
+    gate_px: float = float("nan")  # |uv − uv_pred| gate used this frame
+    plane_z_used: float = float("nan")  # height the pixel was lifted on (plane_z + applied dz)
+    blob_area: float = float("nan")  # tracker's matched area (px²) when it reports one
 
     def diag(self) -> dict[str, float]:
         m = self.measurement
@@ -728,7 +765,7 @@ class WristHandoff:
              re-checked; a measurement when visible_fraction ≥ min_visible.
              → LOST after ``lost_after`` misses, or at once when the prediction
              leaves the image.
-    LOST     no wrist measurement (fuser coasts / static fallback). → ACQUIRE
+    LOST     no wrist measurement (alignment pauses; the frozen static forecast stays). → ACQUIRE
              (fresh template) when the conditions hold again.
     """
 
@@ -753,6 +790,8 @@ class WristHandoff:
         self.confirm = 0
         self.n_init = 0
         self.n_lost = 0
+        self.n_nonfinite = 0  # lifted points dropped because xy / cov were not finite
+        self.events: list[tuple[float, str, str, str]] = []  # (t, from, to, reason) per state change
 
     def seed_identity(self, rgb_static: np.ndarray, box_px) -> np.ndarray | None:
         """Call once at pointing-seed time with the static image + pointing box."""
@@ -779,34 +818,48 @@ class WristHandoff:
     def _gate_px(self, r_px: float, depth: float, state: ObjectState) -> float:
         p = self.p
         Pp = np.asarray(state.covariance, np.float64)[np.ix_([0, 1], [0, 1])]
+        if not np.all(np.isfinite(Pp)):
+            return float(p.gate_max_px)
         sig = float(np.sqrt(max(np.linalg.eigvalsh(Pp).max(), 0.0)))
         sig_px = self.mount.fx * sig / max(depth, 1e-3)
         return float(min(max(p.gate_min_px, p.gate_r_k * r_px) + p.gate_sigma_k * sig_px, p.gate_max_px))
 
     def _measure(self, t, uv_obs, r_px, mask, plane_z, ee_pos, ee_quat, score, v_xy):
-        """(Measurement | None, uv used, visible fraction, reason, rel_cov)."""
+        """(Measurement | None, uv used, visible fraction, reason).
+
+        The Measurement carries ``xy`` (lift through the reconstructed camera pose, world) and
+        ``rel_xy`` (object − TCP from the hand chain only: what the handoff alignment uses).
+
+        Lift corrections: ONE of uv_bias_px / centroid_dz_m (``WristNoise.lift_corrections``).
+        """
         shape = (self.mount.height, self.mount.width)
         uv = np.asarray(uv_obs, np.float64)
         if self.p.truncation_correct:
             uv = correct_truncated_centroid(uv, r_px, mask, shape)
         vis = box_visible_fraction([uv[0], uv[1], r_px, r_px], mask, image_shape=shape)
         if not (vis >= self.p.min_visible):
-            return None, uv, vis, "occluded", None
+            return None, uv, vis, "occluded"
         n = self.noise
-        uv_l = uv - np.asarray(n.uv_bias_px, np.float64)
-        z = float(plane_z) + float(n.centroid_dz_m)
+        bias, dz = n.lift_corrections()
+        uv_l = uv - bias
+        z = float(plane_z) + dz
+        self._z_used = z
         conf = float(np.clip(score, 0.0, 1.0)) * float(vis)
+        if not (conf >= self.p.min_conf):
+            return None, uv, vis, "low_conf"
         try:
             xy = lift_wrist(uv_l, z, ee_pos, ee_quat, self.mount)
             rel = rel_offset(uv_l, z, ee_pos, ee_quat, self.mount)
             kw = {"pix_sigma": n.pix_sigma, "conf": conf, "calib_sigma": n.calib_sigma, "t_sigma": n.t_sigma,
                       "v_xy": v_xy, "z_sigma": n.z_sigma}
             cov = wrist_meas_cov(uv_l, z, ee_pos, ee_quat, self.mount, pose_sigma=n.pose_sigma, **kw)
-            rel_cov = wrist_meas_cov(uv_l, z, ee_pos, ee_quat, self.mount, pose_sigma=0.0, **kw)
         except ValueError:
-            return None, uv, vis, "lift_failed", None
+            return None, uv, vis, "lift_failed"
+        if not (np.all(np.isfinite(xy)) and np.all(np.isfinite(cov)) and np.all(np.isfinite(rel))):
+            self.n_nonfinite += 1
+            return None, uv, vis, "nonfinite"
         m = Measurement(t=t, xy=xy, cov=cov, source="wrist", confidence=conf, rel_xy=rel)
-        return m, uv, vis, "ok", rel_cov
+        return m, uv, vis, "ok"
 
     # ------------------------------------------------------------------ main
     def step(
@@ -824,8 +877,25 @@ class WristHandoff:
         gripper_width: float | None = None,
     ) -> WristResult:
         """One wrist frame captured at ``t``. ``state`` = latest fused ObjectState
-        (predicted to ``t`` here at constant velocity, z replaced by ``plane_z``)."""
+        (predicted to ``t`` here at constant velocity, z replaced by ``plane_z``).
+        Every state change is appended to ``events`` as (t, from, to, reason)."""
+        prev = self.state
+        self._z_used = float("nan")
+        res = self._step(t=t, rgb=rgb, state=state, ee_pos=ee_pos, ee_quat_wxyz=ee_quat_wxyz, plane_z=plane_z,
+                         radius_m=radius_m, static_ok=static_ok, static_hand_gated=static_hand_gated,
+                         gripper_width=gripper_width)
+        res.plane_z_used = self._z_used
+        if res.uv_raw is not None:
+            res.blob_area = float(getattr(self.tracker, "last_area", float("nan")))
+        if self.state != prev:
+            self.events.append((float(t), prev, self.state, str(res.reason)))
+        return res
+
+    def _step(self, *, t, rgb, state, ee_pos, ee_quat_wxyz, plane_z, radius_m, static_ok, static_hand_gated,
+              gripper_width) -> WristResult:
         mask = finger_mask(self.mount, gripper_width)
+        if rgb is not None and tuple(np.asarray(rgb).shape[:2]) != tuple(mask.shape):
+            raise ValueError(f"wrist image {np.asarray(rgb).shape[:2]} != mount {mask.shape} (finger mask)")
         nan = float("nan")
         if state is None:
             if self.state == TRACK:
@@ -837,7 +907,12 @@ class WristHandoff:
         ee_pos = np.asarray(ee_pos, np.float64)
         uv_pred, depth, margin = predict_in_wrist(p, ee_pos, ee_quat_wxyz, self.mount)
         gap = float(np.linalg.norm(p - ee_pos))
-        r_px = scale_px(radius_m, depth, self.mount) if depth > 0 else nan
+        # Size only for a centre in front of the near plane; r_px = fx·r/d explodes as d → 0
+        # (a lost track predicted into the camera plane gave r ≈ 1.4e5 px → OOM grid).
+        # An object bigger than the image is not trackable: treat it as not visible.
+        r_px = scale_px(radius_m, depth, self.mount) if depth >= self.mount.near_m else nan
+        if np.isfinite(r_px) and r_px > max(self.mount.width, self.mount.height):
+            r_px = nan
         shape = (self.mount.height, self.mount.width)
         vis_pred = (
             box_visible_fraction([uv_pred[0], uv_pred[1], r_px, r_px], mask, image_shape=shape)
@@ -848,7 +923,7 @@ class WristHandoff:
         res = WristResult(None, self.state, margin, vis_pred, "", None, uv_pred, depth, gap, r_px)
 
         if self.state == TRACK:
-            if not (margin >= self.p.lost_margin_px) or not (depth > self.mount.near_m):
+            if not (margin >= self.p.lost_margin_px):
                 self._lose()
                 res.state, res.reason = self.state, "left_image"
                 return res
@@ -880,6 +955,7 @@ class WristHandoff:
 
     def _check(self, res, rgb, uv, r_px, mask, gate, thresh) -> str:
         """'' if the tracked uv passes gate + identity, else the reason."""
+        res.gate_px = float(gate)
         if np.hypot(*(np.asarray(uv) - res.uv_pred)) > gate:
             return "gate"
         if self.p.require_identity or self.id_ref is not None:
@@ -908,6 +984,7 @@ class WristHandoff:
             return
         uv, score = hit
         res.uv, res.score = np.asarray(uv, np.float64), float(score)
+        res.uv_raw = res.uv.copy()
         bad = self._check(res, rgb, uv, r_px, mask, self._gate_px(r_px, res.depth_m, state), self.p.id_thresh)
         if bad:
             self.confirm = 0
@@ -920,12 +997,16 @@ class WristHandoff:
         self.state, self.misses, self.confirm = TRACK, 0, 0
         self.n_init += 1
         res.state = TRACK
-        m, uv_c, vis, reason, rel_cov = self._measure(t, uv, r_px, mask, plane_z, ee_pos, ee_quat, score, v_xy)
-        res.measurement, res.uv, res.visible_fraction, res.rel_cov = m, uv_c, vis, rel_cov
+        m, uv_c, vis, reason = self._measure(t, uv, r_px, mask, plane_z, ee_pos, ee_quat, score, v_xy)
+        res.measurement, res.uv, res.visible_fraction = m, uv_c, vis
         res.reason = f"init({why})" if m is not None else reason
 
     def _track_frame(self, res, t, rgb, state, mask, plane_z, ee_pos, ee_quat, v_xy) -> None:
         r_px = res.r_px
+        if not np.isfinite(r_px):  # centre at/behind the near plane or bigger than the image
+            self._miss()
+            res.state, res.reason = self.state, "bad_size"
+            return
         hit = self.tracker.track(rgb, res.uv_pred, r_px, mask)
         if hit is None:
             self._miss()
@@ -933,13 +1014,14 @@ class WristHandoff:
             return
         uv, score = hit
         res.uv, res.score = np.asarray(uv, np.float64), float(score)
+        res.uv_raw = res.uv.copy()
         bad = self._check(res, rgb, uv, r_px, mask, self._gate_px(r_px, res.depth_m, state), self.p.id_track_thresh)
         if bad:
             self._miss()
             res.state, res.reason = self.state, bad
             return
-        m, uv_c, vis, reason, rel_cov = self._measure(t, uv, r_px, mask, plane_z, ee_pos, ee_quat, score, v_xy)
-        res.uv, res.visible_fraction, res.rel_cov = uv_c, vis, rel_cov
+        m, uv_c, vis, reason = self._measure(t, uv, r_px, mask, plane_z, ee_pos, ee_quat, score, v_xy)
+        res.uv, res.visible_fraction = uv_c, vis
         if m is None:
             self._miss()
             res.state, res.reason = self.state, reason

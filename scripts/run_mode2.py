@@ -58,8 +58,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-save", action="store_false", dest="save")
     p.add_argument("--debug", action="store_true", default=True)
     p.add_argument("--save-images", action="store_true", default=False)
-    p.add_argument("--wrist-tilt-deg", type=float, default=None,
-                   help="override wrist_camera.tilt_deg (inward pitch toward the pinch point); default = yaml")
     p.add_argument(
         "--delta",
         type=float,
@@ -317,10 +315,6 @@ def main() -> None:
         )
     if getattr(args, "device", None):
         cfg.setdefault("sim", {})["device"] = args.device
-    # --wrist-tilt-deg: rendered camera, expert depth lift and logs all read this.
-    from interfaces.wrist_cam import apply_tilt_override
-
-    apply_tilt_override(cfg, args.wrist_tilt_deg)
 
     exit_code = 0
     try:

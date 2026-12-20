@@ -150,8 +150,6 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="run exactly these episode seeds (overrides --trials-per-speed and the "
                    "seed + speed*1000 + i scheme); the asset world still comes from --seed")
     p.add_argument("--speeds", type=float, nargs="+", default=list(G1_SPEEDS))
-    p.add_argument("--wrist-tilt-deg", type=float, default=None,
-                   help="override wrist_camera.tilt_deg (inward pitch toward the pinch point); default = yaml")
     p.add_argument("-c", "--sim_cfg_file", default=str(DEFAULT_CFG))
     p.add_argument("-o", "--output_dir", default=str(FORESIGHT_ROOT / "data" / "p1_throw" / "eval"))
     p.add_argument("--seed", type=int, default=9000)
@@ -276,18 +274,20 @@ def _build_parser() -> argparse.ArgumentParser:
     # HSV + CVKalman path, bit-for-bit (the runtime only reads and logs).
     p.add_argument("--filter-warmup-frames", type=int, default=None,
                    help="Filter frames before the first plan (object slides, robot waits). Default: "
-                   "2 (today) for --track-mode kalman, min_frames-1 = 9 for fusion (the CV fit is "
+                   "2 (today) for --track-mode kalman, min_frames-1 = 9 for cv / handoff (the CV fit is "
                    "invalid below 10 points). Set the same value on every arm of an ablation.")
-    p.add_argument("--track-mode", choices=["kalman", "fusion"], default="kalman",
-                   help="kalman = StaticCamEstimator's CVKalman state (today); fusion = DualCamFuser "
-                   "(weighted CV fit over static [+ wrist] points)")
+    p.add_argument("--track-mode", choices=["kalman", "cv", "handoff"], default="kalman",
+                   help="kalman = StaticCamEstimator's CVKalman state (today); cv = weighted CV fit over "
+                   "the static camera's points (baseline); handoff = that CV fit frozen when the wrist "
+                   "takes over (or the hand gates static), wrist = alignment + close verdict only, never "
+                   "merged (needs --wrist-track on; control/track_runtime.py)")
     p.add_argument("--wrist-track", choices=["on", "off"], default="off",
-                   help="fusion only: WristHandoff adds wrist-camera points (same capture time)")
+                   help="handoff only: track the object in the wrist camera (WristHandoff)")
     p.add_argument("--wrist-tracker", choices=["blob", "numpy", "learned"], default="blob",
                    help="wrist tracker: blob = perception.track.BlobTracker (cv2), numpy = hue window, "
                    "learned = perception.fast_head.LearnedTracker (needs --fast-head-ckpt; own wrist template)")
     p.add_argument("--static-tracker", choices=["hsv", "learned"], default="hsv",
-                   help="fusion only: static point source. hsv = estimator HSV lift (today); learned = "
+                   help="cv / handoff: static point source. hsv = estimator HSV lift (today); learned = "
                    "LearnedTracker seeded from the snapped pointing box, lifted on the estimator plane_z, "
                    "HSV lift as the per-frame fallback (logged trk_static_src)")
     p.add_argument("--fast-head-ckpt", default=None,
@@ -295,33 +295,50 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repoint-after", type=int, default=15,
                    help="learned static: re-call the pointing head after this many consecutive misses "
                    "while the hand is not over the object")
-    p.add_argument("--velocity-source", choices=["cv", "kalman"], default="cv",
-                   help="fusion only: output the CV fit, or the fuser's CVKalman on the same merged points")
-    p.add_argument("--wrist-servo", choices=["on", "off"], default="off",
-                   help="fusion + wrist: near the object, re-anchor / latch XY = TCP + wrist rel offset "
-                   "(clipped to --servo-max-m around p̂); v̂ feed-forward unchanged")
-    p.add_argument("--servo-gap-m", type=float, default=0.08, help="servo when |p̂ − TCP| <= this (m)")
-    p.add_argument("--servo-max-m", type=float, default=0.015, help="max |servo anchor − p̂| (m)")
     p.add_argument("--require-valid-to-close", choices=["on", "off"], default="off",
-                   help="hold the policy's first close while the track is invalid and the wrist is not "
-                   "tracking (max --close-gate-max-wait frames)")
+                   help="kalman / cv: hold the policy's first close while the track is invalid (max "
+                   "--close-gate-max-wait frames). handoff always holds it on the wrist verdict")
     p.add_argument("--track-noise", default=None,
-                   help="json/yaml with static/wrist/fuser/handoff noise overrides (TrackConfig.load_noise)")
+                   help="json/yaml with static/wrist/fit/handoff noise overrides (TrackConfig.load_noise)")
+    # Gate overrides (applied on top of --track-noise; default None = keep the file / code default).
+    p.add_argument("--wrist-gate-r-k", type=float, default=None,
+                   help="HandoffParams.gate_r_k: wrist pixel gate = max(min, k·r_px) + σ term (code default 0.5)")
+    p.add_argument("--wrist-min-conf", type=float, default=None,
+                   help="HandoffParams.min_conf: drop wrist points with score × visibility below this (default 0.3)")
+    p.add_argument("--fit-min-frames", type=int, default=None,
+                   help="CVFit.min_frames (CV fit valid from this many points; default 10)")
+    p.add_argument("--align-tol-m", type=float, default=0.010,
+                   help="handoff: close verdict when |wrist object − TCP| predicted gripper-close-time "
+                   "ahead is within this (m; DESIGN_V3 w = 10 mm)")
+    p.add_argument("--align-max-m", type=float, default=0.030,
+                   help="handoff: max |wrist anchor − frozen static forecast| (m); beyond = clipped, no verdict")
+    # Run robustness.
+    p.add_argument("--max-consecutive-crashes", type=int, default=5,
+                   help="abort the run after this many crashed episodes in a row (0 = never)")
+    p.add_argument("--resume", action="store_true",
+                   help="keep metrics.jsonl and skip (speed, seed) episodes already recorded in it")
     return p
 
 
-def resolve_warmup_frames(args) -> int | None:
+def resolve_warmup_frames(args, track_cfg=None) -> int | None:
     """--filter-warmup-frames, else None (= FILTER_WARMUP_BEFORE) for kalman and
-    DualCamFuser min_frames − 1 for fusion, so the first plan sees a valid CV fit."""
+    CVFit min_frames − 1 for cv / handoff, so the first plan sees a valid CV fit.
+    min_frames honours an override (``track_cfg.fit_kwargs`` from --track-noise /
+    --fit-min-frames) before the code default."""
     n = getattr(args, "filter_warmup_frames", None)
     if n is not None:
         if int(n) < 0:
             raise SystemExit("--filter-warmup-frames must be >= 0")
         return int(n)
-    if getattr(args, "track_mode", "kalman") == "fusion":
-        from perception.fusion import DualCamFuser
+    if getattr(args, "track_mode", "kalman") in ("cv", "handoff"):
+        mf = (getattr(track_cfg, "fit_kwargs", None) or {}).get("min_frames")
+        if mf is None:
+            mf = getattr(args, "fit_min_frames", None)
+        if mf is None:
+            from perception.cv_fit import CVFit
 
-        return DualCamFuser().min_frames - 1
+            mf = CVFit().min_frames
+        return int(mf) - 1
     return None
 
 
@@ -333,16 +350,18 @@ def track_config_from_args(args):
         mode=str(getattr(args, "track_mode", "kalman")),
         wrist=getattr(args, "wrist_track", "off") == "on",
         wrist_tracker=str(getattr(args, "wrist_tracker", "blob")),
-        velocity_source=str(getattr(args, "velocity_source", "cv")),
-        servo=getattr(args, "wrist_servo", "off") == "on",
-        servo_gap_m=float(getattr(args, "servo_gap_m", 0.08)),
-        servo_max_m=float(getattr(args, "servo_max_m", 0.015)),
         require_valid_to_close=getattr(args, "require_valid_to_close", "off") == "on",
         static_tracker=str(getattr(args, "static_tracker", "hsv")),
         fast_head_ckpt=getattr(args, "fast_head_ckpt", None),
         repoint_after=int(getattr(args, "repoint_after", 15)),
+        align_tol_m=float(getattr(args, "align_tol_m", 0.010)),
+        align_max_m=float(getattr(args, "align_max_m", 0.030)),
     )
     cfg.load_noise(getattr(args, "track_noise", None))
+    cfg.override(
+        handoff={"gate_r_k": getattr(args, "wrist_gate_r_k", None), "min_conf": getattr(args, "wrist_min_conf", None)},
+        fit={"min_frames": getattr(args, "fit_min_frames", None)},
+    )
     cfg.validate()
     return cfg
 
@@ -506,7 +525,7 @@ def warm_filter(scene, est, *, point_fn=None, table_z: float = 0.0, blank: str =
     log = {} if log is None else log
     seen_before = 0
     # ``n_before`` (--filter-warmup-frames): frames before the planning frame; default
-    # FILTER_WARMUP_BEFORE (today). The CV fit (--track-mode fusion) needs min_frames − 1.
+    # FILTER_WARMUP_BEFORE (today). The CV fit (--track-mode cv / handoff) needs min_frames − 1.
     n_before = FILTER_WARMUP_BEFORE if n_before is None else int(n_before)
     # One extra loop turn: the last frame is the planning frame itself.
     for i in range(n_before + 1):
@@ -602,10 +621,68 @@ def _step_runtime(runtime, scene, est, filt_state, imgs_robot: dict, t_cap: floa
 
             box = np.asarray(point_fn(imgs_robot), dtype=np.float64).reshape(4)
             return snap_to_blob(static_rgb, box)
+    # handoff verdict height check: nearest depth between the fingertips (wrist depth image).
+    finger_depth = None
+    if runtime.cfg.mode == "handoff" and "wrist_cam" in getattr(scene, "cameras", {}):
+        finger_depth = float(scene.get_wrist_depth_m())
     return runtime.step(
         float(t_cap), static_rgb, None if wrist is None else _rgb_frame(wrist), est, ee, ee_q, None,
         float(scene.get_finger_gap_m()), est_state=filt_state, latched=bool(latched), repoint_fn=repoint_fn,
+        wrist_depth_m=finger_depth,
     )
+
+
+def _vgate_record(t: float, wait: int, trk) -> dict:
+    """One valid-to-close decision with the inputs that made it (meta ``track.valid_close_log``).
+
+    Handoff: ``verdict`` names the first failing check (control.track_runtime.VERDICT_CODES) and
+    the numbers behind it (alignment error predicted one close time ahead, hit age, finger depth
+    vs threshold, anchor clip). Other modes: just ``close_ok`` / ``state_valid``."""
+    from control.track_runtime import VERDICT_CODES
+
+    lg = trk.log
+    names = {v: k for k, v in VERDICT_CODES.items()}
+
+    def f(k):
+        v = lg.get(k)
+        return None if v is None or not np.isfinite(v) else round(float(v), 4)
+
+    vc = f("verdict_code")
+    return {"t": round(float(t), 4), "wait": int(wait), "close_ok": bool(trk.close_ok),
+            "verdict_code": vc, "verdict": None if vc is None else names.get(int(vc), "?"),
+            "align_err_lead_mm": f("align_err_lead_mm"), "align_err_mm": f("align_err_mm"),
+            "align_hit_age_s": f("align_hit_age_s"), "align_n_hits": f("align_n_hits"),
+            "align_corr_mm": f("align_corr_mm"), "align_clipped": f("align_clipped"),
+            "finger_depth_m": f("finger_depth_m"), "verdict_depth_thr_m": f("verdict_depth_thr_m"),
+            "handoff_state": f("handoff_state"), "wrist_reason_code": f("wrist_reason_code"),
+            "frozen": f("frozen"), "state_valid": f("state_valid")}
+
+
+def _fmt_vgate(rec: dict) -> str:
+    keys = ("verdict", "align_err_lead_mm", "align_hit_age_s", "align_n_hits", "finger_depth_m",
+            "verdict_depth_thr_m", "align_clipped", "handoff_state", "wrist_reason_code", "state_valid")
+    return " ".join(f"{k}={rec.get(k)}" for k in keys if rec.get(k) is not None)
+
+
+def log_track_summary(track: dict, *, seed=None, speed=None) -> None:
+    """One INFO line per episode with the handoff story (freeze → align → verdict → close)."""
+    s = (track or {}).get("summary") or {}
+    if s.get("mode") != "handoff":
+        return
+    vlog = track.get("valid_close_log") or []
+    last = vlog[-1] if vlog else {}
+    logging.info(
+        "handoff episode seed=%s v=%s: freeze t=%s (%s, window %s) unfreeze=%s first_hit t=%s align=%d fr "
+        "(clipped %d, max corr %s mm) verdict_ok=%d fr first t=%s close-gate=%s/%s wait=%s "
+        "static_ignored=%d fit_push_frozen=%d phases=%s verdicts=%s",
+        seed, speed, s.get("freeze_t"), s.get("freeze_reason"), s.get("freeze_n_window"), s.get("n_unfreeze"),
+        s.get("first_hit_t"), s.get("n_align", 0), s.get("n_align_clipped", 0), s.get("max_align_corr_mm"),
+        s.get("n_verdict_ok", 0), s.get("first_verdict_ok_t"), last.get("outcome", "never-asked"),
+        last.get("verdict"), last.get("wait"), s.get("n_static_ignored", 0), s.get("n_fit_push_frozen", 0),
+        s.get("phase_frames"), s.get("verdict_code_frames"))
+    if s.get("n_fit_push_frozen"):
+        logging.error("handoff invariant broken: the static fit was stepped %d time(s) while frozen",
+                      s["n_fit_push_frozen"])
 
 
 def instruction_for(meta: dict, instruction_target: str, *, seed: int | None) -> tuple[str, str]:
@@ -723,12 +800,12 @@ def track_episode_meta(runtime, episode: dict, meta: dict) -> dict:
     from meta ``cubes`` / phase-0 ``distractor_pos``, None when the scene has none). Adds the
     per-row ``est_err_mm`` (and ``anchor_err_mm`` with a runtime) to ``episode`` in place.
     """
-    from control.track_runtime import HANDOFF_CODES, truth_diagnostics
+    from control.track_runtime import codes_meta, truth_diagnostics
 
     out: dict = {}
     if runtime is not None:
         out["summary"] = runtime.episode_summary()
-        out["handoff_codes"] = dict(HANDOFF_CODES)
+        out.update(codes_meta())  # every per-frame code table: handoff / phase / freeze / verdict / ...
         out["config"] = meta.get("track_config")
     if "est_pos" not in episode or "obj_pos_capture" not in episode or "gripper" not in episode:
         return out
@@ -1345,10 +1422,15 @@ def run_episode_policy(
         steps_since_plan = 1 if will_replan else steps_since_plan + 1
         imgs = scene.get_images()
         oracle_now = scene.get_object_state()
+        # TCP pose at this capture (pre-step): the pose the runtime projects the wrist with,
+        # so the wrist diagnostics labels below use it too (label_timing = "capture").
+        ee_cap, ee_q_cap = (np.asarray(x, dtype=np.float64).copy() for x in scene.get_ee_pose())
         # Filter arm: feed this frame to the camera filter so it can give us
         # its guess. Oracle and zero arms skip this (filt_state stays None).
         filt_state = None
         trk = None  # TrackOut of this frame (filter arm)
+        t_perc0 = time.perf_counter()
+        time_policy_ms = float("nan")
         if est is not None:
             # shortcut: HSV+Kalman estimator; the learned fast tracker (TASKS 13) plugs in here,
             # returning the same ObjectState (position, velocity, covariance, timestamp, valid).
@@ -1360,21 +1442,23 @@ def run_episode_policy(
                 hand=scene.get_ee_pose(),  # robot proprio (TCP pos, quat wxyz), never object truth
             )
             # Tracking runtime: kalman mode hands filt_state back untouched (not substituted here);
-            # fusion mode returns the DualCamFuser state (static + wrist at this same capture).
+            # cv mode returns the static CV fit; handoff returns the static fit until the freeze, then
+            # the frozen forecast with XY replaced by the wrist anchor while the wrist aligns.
             trk = _step_runtime(runtime, scene, est, filt_state, imgs_robot, t_c, latched=hold.latched,
                                 point_fn=point_fn)
             if runtime.cfg.mode != "kalman":
                 filt_state = trk.state
+        time_perception_ms = (time.perf_counter() - t_perc0) * 1e3
         # Policy-path estimate: filter arm never falls back to sim truth (oracle arm = explicit G1 truth).
         est_now = filt_state if est is not None else oracle_now
         if est_now is None or not bool(est_now.valid):
             n_est_invalid += 1
         if est_now is not None:
             last_est = est_now
-        # Re-anchor / latch source: the tracked p̂, or the wrist servo anchor when it is active
-        # (replaces p̂ XY, never added on top; z and v̂ stay the tracked ones).
+        # Re-anchor / latch source: the tracked p̂, or (handoff) the wrist alignment anchor when
+        # it is active (replaces p̂ XY, never added on top; z and v̂ stay the tracked ones).
         anchor_src = last_est
-        if trk is not None and trk.servo_active and last_est is not None:
+        if trk is not None and trk.align_active and last_est is not None:
             anchor_src = ObjectState(np.r_[trk.anchor_xy, last_est.position[2]], last_est.velocity.copy(),
                                      last_est.covariance, last_est.timestamp, last_est.valid)
         # Latch / hold events at capture (§4.1.7), from the tracked object only.
@@ -1436,8 +1520,10 @@ def run_episode_policy(
                     batch_used["observation.state"] = st
             # Seeded flow-matching noise (else LeRobot draws torch.normal unseeded).
             noise = torch.randn(noise_shape, generator=noise_gen, device=device)
+            t_pol0 = time.perf_counter()
             with torch.inference_mode():
                 chunk = policy.predict_action_chunk(batch_used, noise=noise)
+            time_policy_ms = (time.perf_counter() - t_pol0) * 1e3
             # Buffer on: keep the whole chunk, so slots past the latency are still there
             # to run until the next replan (else L >= n_exec·dt leaves nothing due).
             n_keep = int(chunk.shape[1]) if action_buf is not None else n_exec
@@ -1474,6 +1560,7 @@ def run_episode_policy(
                 )
             else:
                 plan.extend(chunk)  # play from the first action, however stale
+        t_ctrl0 = time.perf_counter()
         if action_buf is not None:
             act_np = action_buf.pop_due(now_k + 1e-6)
             if act_np is None:  # everything was stale: hold the last command
@@ -1488,8 +1575,8 @@ def run_episode_policy(
         # Overlays and v̂ FF read the same estimate as the policy (None = none yet).
         ref_state = last_est
         if anchor_rel and act_np is not last_act and (ref_state is not None or hold.latched):
-            # d_k + anchor for the moment this slot runs: newest estimate (servo anchor when
-            # active), or the hold anchor.
+            # d_k + anchor for the moment this slot runs: newest estimate (wrist alignment
+            # anchor when active), or the hold anchor.
             act_np = np.asarray(act_np, dtype=np.float64).reshape(-1).copy()
             anchor_k = runtime_anchor(anchor_src, now_t, hold.anchor)
             log["d_k"].append(act_np[0:3].copy())
@@ -1505,6 +1592,7 @@ def run_episode_policy(
             log["anchor"].append(np.full(3, np.nan))
         last_act = np.asarray(act_np, dtype=np.float64).reshape(-1)
         pos, quat, grip = action_to_ee(last_act)
+        policy_grip_raw = float(grip)  # before close gate / valid-to-close / P_s / reflex
 
         # ----- GLUE (grasp latch) -----
         # Close near object → free to PhysX in the closed hand.
@@ -1539,16 +1627,26 @@ def run_episode_policy(
                 pos[0:2] += (p_now - p0)[0:2]
                 grip, want_close = 1.0, False
 
-        # ----- VALID-TO-CLOSE (tracking runtime, --require-valid-to-close on) -----
-        # Keep the gripper open while the track is invalid and the wrist is not tracking
-        # (TrackOut.close_ok), first close only; times out after --close-gate-max-wait.
+        # ----- VALID-TO-CLOSE (tracking runtime: --require-valid-to-close on, or --track-mode handoff) -----
+        # Keep the gripper open while TrackOut.close_ok is False: kalman / cv = track invalid;
+        # handoff = no wrist close verdict yet (object not within align_tol_m of the pinch at close
+        # completion, or its top not inside the pads). First close only; times out after
+        # --close-gate-max-wait. Every outcome is logged (vgate_log → meta track.valid_close_log).
         close_held_invalid = 0.0
-        if (trk is not None and runtime.cfg.require_valid_to_close and not vgate_done and want_close
+        if (trk is not None and runtime.cfg.close_gate_on and not vgate_done and want_close
                 and float(scene.get_gripper_open()) > 0.5):
+            rec = _vgate_record(now_t, vgate_wait, trk)
             if trk.close_ok or vgate_wait >= int(valid_close_max_wait):
                 vgate_done = True
-                vgate_log.append({"t": now_t, "wait": vgate_wait, "close_ok": bool(trk.close_ok)})
+                rec["outcome"] = "pass" if trk.close_ok else "timeout"
+                vgate_log.append(rec)
+                (logging.info if trk.close_ok else logging.warning)(
+                    "valid-to-close %s after %d held frame(s): %s", rec["outcome"], vgate_wait, _fmt_vgate(rec))
             else:
+                if vgate_wait == 0:
+                    logging.info("valid-to-close: holding the first close (%s)", _fmt_vgate(rec))
+                rec["outcome"] = "hold"
+                vgate_log.append(rec)
                 vgate_wait += 1
                 close_held_invalid = 1.0
                 grip, want_close = 1.0, False
@@ -1797,6 +1895,7 @@ def run_episode_policy(
             v_ff = hold.ff_velocity(object_velocity_ff(ref_state, holding=False))
         log["v_ff"].append(np.zeros(3) if v_ff is None else np.asarray(v_ff))
         scene.set_ee_target(pos, quat, grip, vel_w=v_ff)
+        time_control_ms = (time.perf_counter() - t_ctrl0) * 1e3
         hold.sent(now_t, grip)
         # Book the command we actually sent (claim proprio rolls from this log).
         sent_t.append(float(now_t))
@@ -1867,13 +1966,26 @@ def run_episode_policy(
         log["obj_pos_capture"].append(np.asarray(oracle_now.position, dtype=np.float64).copy())
         log["close_held_invalid"].append(close_held_invalid)
         if trk is not None:
-            for k, v in trk.log.items():
+            # Copy: the runtime returns its cached TrackOut for a repeated capture time.
+            trk_log = dict(trk.log)
+            trk_log.update(
+                delta_applied_s=float(delta_applied),
+                est_stale_s=float("nan") if last_est is None else float(now_t) - float(last_est.timestamp),
+                policy_grip_raw=policy_grip_raw,
+                gate_wait_s=float(gate_wait + vgate_wait + ps_wait) * dt,
+                time_perception_ms=time_perception_ms,
+                time_policy_ms=time_policy_ms,
+                time_control_ms=time_control_ms,
+            )
+            for k, v in trk_log.items():
                 log.setdefault(f"trk_{k}", []).append(float(v))
         if diag_mount is not None:
             from interfaces.wrist_cam import wrist_cam_pose_world, wrist_point_label
 
-            w_pos, w_quat = wrist_cam_pose_world(ee, ee_quat, diag_mount)
-            w_box, w_ok, _ = wrist_point_label(st.position, diag_size, ee, ee_quat, diag_mount)
+            # Capture-time labels (same instant as trk_wrist_u/v): object truth at capture and
+            # the TCP pose the wrist image was taken from (post-step poses were ~6.7 mm off at 1 m/s).
+            w_pos, w_quat = wrist_cam_pose_world(ee_cap, ee_q_cap, diag_mount)
+            w_box, w_ok, _ = wrist_point_label(oracle_now.position, diag_size, ee_cap, ee_q_cap, diag_mount)
         else:
             w_pos, w_quat, w_box, w_ok = np.full(3, np.nan), np.full(4, np.nan), np.full(4, np.nan), False
         log["wrist_cam_pos_w"].append(w_pos)
@@ -1937,6 +2049,14 @@ def run_episode_policy(
     meta["tracker_on"] = tracker_on(episode, meta)
     meta["track"] = track_episode_meta(runtime, episode, meta)
     meta["track"]["valid_close_log"] = vgate_log
+    log_track_summary(meta["track"], seed=seed, speed=speed)
+    # Wrist diagnostics labels (point_box_wrist, wrist_cam_pos_w/quat) are at the capture
+    # instant (object truth + TCP pose before the step), like trk_wrist_u/v.
+    meta["label_timing"] = "capture"
+    if diag_mount is not None:
+        from eval.run_records import mount_meta
+
+        meta["wrist_mount"] = mount_meta(diag_mount)
     meta["close_gate"] = close_gate
     meta["close_gate_log"] = gate_log
     meta["ps_close"] = ps_close
@@ -2072,7 +2192,8 @@ def _save_conditioning_trace(
         "force_place": np.asarray([int(bool(meta.get("force_place")))], dtype=np.int8),
     }
     h5_path = out_dir / f"eval_model_v{speed:.2f}_s{seed}_cond.h5"
-    write_episode_h5(h5_path, episode, extra=extra)
+    write_episode_h5(h5_path, episode, extra=extra,
+                     attrs={"label_timing": str(meta.get("label_timing", "post_step"))})
 
     n_frames = int(np.asarray(episode["object_pos"]).shape[0]) if "object_pos" in episode else 0
     side = {
@@ -2103,6 +2224,8 @@ def _save_conditioning_trace(
         "off_table": meta.get("off_table"),
         "timing": meta.get("timing"),
         "track": meta.get("track"),
+        "label_timing": meta.get("label_timing"),
+        "wrist_mount": meta.get("wrist_mount"),
         **{k: meta[k] for k in ("max_stage", "z_max", "z_end", "z_min") if k in meta},
         **episode_for_json(episode),
     }
@@ -2118,15 +2241,34 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
     (never-held | held-no-lift | lifted-no-place | success), append one
     line to metrics.jsonl. Returns the speed's success rate.
     n = --trials-per-speed. 20 is a scout. Use n >= 80 to claim G1.
+
+    A crashed episode writes a "crashed" record (error type / message / traceback) and
+    counts as a failure in ``success_rate`` (``success_rate_completed`` leaves it out);
+    ``--max-consecutive-crashes`` in a row abort the run (returned ``aborted``).
+    ``--resume`` skips (speed, seed) already in metrics.jsonl; the rates are then computed
+    from every record of this speed in the file.
     """
-    from sim.success import classify_policy_failure, episode_diagnostics
+    import traceback
+
+    from eval.run_records import crash_record, done_episodes, dumps, outcome_summary, read_metrics
 
     n = int(args.trials_per_speed)
     # Each speed gets its own seed range, and each trial adds 1.
     # Different speeds never reuse the same start. Reruns repeat exactly.
-    seed = int(args.seed) + int(round(speed * 1000))
-    successes = 0
+    base_seed = int(args.seed) + int(round(speed * 1000))
     t0 = time.time()
+    # Built once in main() (validated there); per-speed fallback for direct callers.
+    track_cfg = getattr(args, "_track_cfg", None) or track_config_from_args(args)
+    warmup = resolve_warmup_frames(args, track_cfg)
+    done = done_episodes(metrics_path) if bool(getattr(args, "resume", False)) else set()
+    max_cc = int(getattr(args, "max_consecutive_crashes", 5) or 0)
+    run_cfg = {k: (str(v) if v is not None else None) for k, v in (
+        ("arm", Path(args.output_dir).name), ("cond_source", getattr(args, "cond_source", None)),
+        ("checkpoint", getattr(args, "checkpoint", None)), ("track_mode", getattr(args, "track_mode", None)),
+        ("wrist_track", getattr(args, "wrist_track", None)), ("wrist_tracker", getattr(args, "wrist_tracker", None)),
+        ("static_tracker", getattr(args, "static_tracker", None)),
+        ("track_noise", getattr(args, "track_noise", None)))}
+    aborted = None
     device = args._device
     from sim.state_machine import episode_max_steps
 
@@ -2146,11 +2288,14 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
     if seed_list:
         n = len(seed_list)
     for i in range(n):
-        if seed_list:
-            seed = int(seed_list[i])
+        seed = int(seed_list[i]) if seed_list else base_seed + i
+        if (round(float(speed), 4), seed) in done:
+            logging.info("eval speed=%.2f trial %d/%d seed=%d: already in %s (--resume), skip",
+                         speed, i + 1, n, seed, metrics_path)
+            continue
         logging.info("eval speed=%.2f trial %d/%d seed=%d", speed, i + 1, n, seed)
-        # A crashed trial counts as a failure (ok=False) and is logged with
-        # the full error. It still counts in n, so the rate is not inflated.
+        # A crashed trial writes a "crashed" record with the full error. It still counts
+        # in n (as a failure), so the rate is not inflated.
         try:
             n_act = args.n_action_steps
             if n_act is None:
@@ -2177,8 +2322,8 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
                 pointing_head=getattr(args, "_pointing_head", None),
                 instruction_target=str(getattr(args, "instruction_target", "target")),
                 replay=(getattr(args, "_replay", None) or {}).get(int(seed)),
-                track_cfg=track_config_from_args(args),
-                filter_warmup_frames=resolve_warmup_frames(args),
+                track_cfg=track_cfg,
+                filter_warmup_frames=warmup,
                 valid_close_max_wait=int(getattr(args, "close_gate_max_wait", 8)),
                 inject_latency_s=float(getattr(args, "inject_latency_s", 0.0)),
                 close_time=getattr(args, "_close_time", None),
@@ -2221,150 +2366,181 @@ def eval_speed_bin(args, scene, policy, speed: float, metrics_path: Path) -> dic
             )
             ok = episode_success_policy(episode, carry_pose=np.asarray(meta.get("carry_pose")))
             meta["b1_success"], meta["b1_failure"] = policy_b1(episode, meta)
-        except Exception as ex:
-            logging.exception("eval episode failed: %s", ex)
-            episode = {}
-            ok = False
-            meta = {}
+        except Exception as ex:  # noqa: BLE001 — one bad episode must not kill the run
+            logging.exception("eval episode crashed (speed=%.2f seed=%d): %s", speed, seed, ex)
+            rec = crash_record(ex, seed=seed, speed=speed, config=run_cfg, tb=traceback.format_exc())
+            try:
+                with open(metrics_path, "a") as fp:
+                    fp.write(dumps(rec) + "\n")
+            except OSError:
+                logging.exception("could not write the crash record")
+            args._consec_crashes = int(getattr(args, "_consec_crashes", 0)) + 1
+            if max_cc and args._consec_crashes >= max_cc:
+                aborted = (f"{args._consec_crashes} consecutive crashed episodes (--max-consecutive-crashes "
+                           f"{max_cc}); last: {type(ex).__name__}: {ex}")
+                logging.error("ABORTING RUN: %s", aborted)
+                break
+            continue
+        args._consec_crashes = 0
+        try:
+            _record_episode(args, scene, speed=speed, seed=seed, episode=episode, meta=meta, ok=ok,
+                            metrics_path=metrics_path, save_cond=save_cond, save_images=save_images,
+                            out_dir=out_dir)
+        except Exception as ex:  # noqa: BLE001 — a logging failure must never kill the run
+            logging.exception("post-episode logging failed (speed=%.2f seed=%d): %s", speed, seed, ex)
+            try:
+                with open(metrics_path, "a") as fp:
+                    fp.write(dumps({"speed_m_s": speed, "seed": seed, "success": bool(ok), "failure": None,
+                                    "post_episode_error": True, "error_type": type(ex).__name__,
+                                    "error_msg": str(ex), "traceback": traceback.format_exc(),
+                                    "config": run_cfg}) + "\n")
+            except OSError:
+                logging.exception("could not write the fallback record")
 
-        if ok:
-            successes += 1
-        # diag = max/end/min object height etc., logged so a label can be checked.
-        diag = episode_diagnostics(episode if episode else None)
-        holding = None
-        if episode:
-            holding = episode.get("holding")
-        # Policy label from the 0/1 holding log + max object height:
-        #   never held → never-held; held but z_max < 12 cm → held-no-lift;
-        #   lifted but not in bowl → lifted-no-place; else success.
-        tax = classify_policy_failure(
-            success=ok,
-            holding=holding,
-            object_z_max=diag["z_max"],
-        )
-        # Physics grasp (throw): timing label from the logged tracks.
-        if episode and meta.get("grasp_mode") == "physics":
-            meta["timing"] = episode_timing(episode, meta, ok)
-        cond_path = None
-        if save_cond and episode:
-            cond_path = _save_conditioning_trace(
-                out_dir,
-                speed=speed,
-                seed=seed,
-                episode=episode,
-                meta=meta,
-                zero_conditioning=bool(args.zero_conditioning),
-                success=ok,
-                failure=tax,
-            )
-        # One line per trial. Settings are stored with each line so a
-        # normal run and a zero-conditioning run can be told apart later.
-        rec = {
-            "speed_m_s": speed,
-            "seed": seed,
-            "success": ok,
-            "failure": tax,
-            "model": "model",
-            "zero_conditioning": bool(args.zero_conditioning),
-            "cond_source": str(args.cond_source),
-            "checkpoint": str(args.checkpoint),
-            "n_action_steps": meta.get("n_action_steps"),
-            "delta": meta.get("delta", float(args.delta)),
-            "no_attach": bool(getattr(args, "no_attach", False)),
-            "force_place": bool(getattr(args, "force_place", False)),
-            "filter_warmup_frames": meta.get("filter_warmup_frames"),
-            "filter_redetects": meta.get("filter_redetects"),
-            "filter_valid_rate": meta.get("filter_valid_rate"),
-            "filter_vs_truth": meta.get("filter_vs_truth"),
-            "placed_released": meta.get("placed_released"),
-            "n_replans": meta.get("n_replans"),
-            "grasp_mode": meta.get("grasp_mode"),
-            "policy_seed": meta.get("policy_seed"),
-            "overlays": meta.get("overlays"),
-            "reflex_close_t": meta.get("reflex_close_t"),
-            "n_hold_steps": meta.get("n_hold_steps"),
-            "off_table": meta.get("off_table"),
-            "timing": meta.get("timing"),
-            # Asset identity (fixed per process; proves multi-worker diversity).
-            "frames": meta.get("frames"),
-            "cond_shift_m": meta.get("cond_shift_m"),
-            "hold_latch_t": meta.get("hold_latch_t"),
-            "hold_confirm_t": meta.get("hold_confirm_t"),
-            "n_est_invalid": meta.get("n_est_invalid"),
-            "b1_success": meta.get("b1_success"),
-            "b1_failure": meta.get("b1_failure"),
-            "target_source": meta.get("target_source"),
-            "robot_blank_cam": meta.get("robot_blank_cam"),
-            "instruction_target": meta.get("instruction_target"),
-            "named_object": meta.get("named_object"),
-            "pointing": meta.get("pointing"),
-            "went_to": meta.get("went_to"),
-            "tracker_on": meta.get("tracker_on"),
-            "replay_json": meta.get("replay_json"),
-            "state_dim": meta.get("state_dim"),
-            "language": meta.get("language"),
-            "language_scene": meta.get("language_scene"),
-            "sanity": meta.get("sanity"),
-            "language": meta.get("language"),
-            "distractor_category": meta.get("distractor_category"),
-            "distractor_pos": meta.get("distractor_pos"),
-            "init_pos": meta.get("init_pos"),
-            "init_vel": meta.get("init_vel"),
-            "close_gate": meta.get("close_gate"),
-            "close_gate_log": meta.get("close_gate_log"),
-            "track": meta.get("track"),
-            "ps_close": meta.get("ps_close"),
-            "ps_log": meta.get("ps_log"),
-            "asset_seed": meta.get("asset_seed"),
-            "category": meta.get("category"),
-            "container_category": meta.get("container_category"),
-            "usd": meta.get("usd"),
-            "container_usd": meta.get("container_usd"),
-            **diag,
-        }
-        if meta.get("conditioning_debug"):
-            rec["conditioning_debug"] = meta["conditioning_debug"]
-        if cond_path is not None:
-            rec["h5"] = str(cond_path)
-        # Append right away so a crash later does not lose finished trials.
-        with open(metrics_path, "a") as fp:
-            fp.write(json.dumps(rec) + "\n")
-
-        # --debug only: one stitched video per trial. File name has ok or the label.
-        if save_images and episode:
-            from sim.video import write_debug_mp4
-
-            fps = int(scene.cfg["static_camera"]["fps"])
-            tag = "ok" if ok else tax
-            mp4 = out_dir / f"eval_model_v{speed:.2f}_s{seed}_{tag}.mp4"
-            sv = meta.get("sanity") or {}
-            info = [
-                f"Task text fed: {meta.get('language')}",
-                f"Scene: {meta.get('category')} -> {meta.get('container_category')}",
-            ]
-            if sv.get("blank_cam", "none") != "none":
-                info.append(f"Model camera BLANKED: {sv['blank_cam']} (video shows real view)")
-            if sv.get("cond_vel") is not None:
-                info.append(f"v-hat overridden: {sv['cond_vel']} m/s")
-            if sv.get("gripper_state", "none") != "none":
-                info.append(f"Gripper state fed: {sv['gripper_state']}")
-            if meta.get("cond_shift_m"):
-                info.append(f"p-hat shifted: {meta['cond_shift_m']} m")
-            write_debug_mp4(dict(episode, overlay_info=info), mp4, fps=fps)
-
-        seed += 1
-
-    # Summary row for this speed. These rows become the G1 table.
+    # Summary row for this speed (from the file, so --resume counts earlier episodes).
     # Only a rate; no confidence range here. With n=20 it is a scout.
     elapsed = time.time() - t0
-    rate = successes / n if n else 0.0
+    recs = [r for r in read_metrics(metrics_path) if round(float(r.get("speed_m_s", -1)), 4) == round(float(speed), 4)]
+    o = outcome_summary(recs)
     return {
         "speed_m_s": speed,
-        "attempts": n,
-        "successes": successes,
-        "success_rate": rate,
+        "attempts": o["n"],
+        "successes": int(sum(bool(r.get("success")) for r in recs)),
+        "success_rate": o["success_all"] or 0.0,
+        "n_crashed": o["n_crashed"],
+        "success_rate_completed": o["success_completed"],
         "elapsed_s": elapsed,
+        "aborted": aborted,
     }
+
+
+def _record_episode(args, scene, *, speed, seed, episode, meta, ok, metrics_path, save_cond, save_images,
+                    out_dir) -> None:
+    """Label + save one finished episode: h5/json trace, metrics.jsonl line, --debug MP4."""
+    from eval.run_records import dumps
+    from sim.success import classify_policy_failure, episode_diagnostics
+
+    # diag = max/end/min object height etc., logged so a label can be checked.
+    diag = episode_diagnostics(episode if episode else None)
+    holding = None
+    if episode:
+        holding = episode.get("holding")
+    # Policy label from the 0/1 holding log + max object height:
+    #   never held → never-held; held but z_max < 12 cm → held-no-lift;
+    #   lifted but not in bowl → lifted-no-place; else success.
+    tax = classify_policy_failure(
+        success=ok,
+        holding=holding,
+        object_z_max=diag["z_max"],
+    )
+    # Physics grasp (throw): timing label from the logged tracks.
+    if episode and meta.get("grasp_mode") == "physics":
+        meta["timing"] = episode_timing(episode, meta, ok)
+    cond_path = None
+    if save_cond and episode:
+        cond_path = _save_conditioning_trace(
+            out_dir,
+            speed=speed,
+            seed=seed,
+            episode=episode,
+            meta=meta,
+            zero_conditioning=bool(args.zero_conditioning),
+            success=ok,
+            failure=tax,
+        )
+    # One line per trial. Settings are stored with each line so a
+    # normal run and a zero-conditioning run can be told apart later.
+    rec = {
+        "speed_m_s": speed,
+        "seed": seed,
+        "success": ok,
+        "failure": tax,
+        "model": "model",
+        "zero_conditioning": bool(args.zero_conditioning),
+        "cond_source": str(args.cond_source),
+        "checkpoint": str(args.checkpoint),
+        "n_action_steps": meta.get("n_action_steps"),
+        "delta": meta.get("delta", float(args.delta)),
+        "no_attach": bool(getattr(args, "no_attach", False)),
+        "force_place": bool(getattr(args, "force_place", False)),
+        "filter_warmup_frames": meta.get("filter_warmup_frames"),
+        "filter_redetects": meta.get("filter_redetects"),
+        "filter_valid_rate": meta.get("filter_valid_rate"),
+        "filter_vs_truth": meta.get("filter_vs_truth"),
+        "placed_released": meta.get("placed_released"),
+        "n_replans": meta.get("n_replans"),
+        "grasp_mode": meta.get("grasp_mode"),
+        "policy_seed": meta.get("policy_seed"),
+        "overlays": meta.get("overlays"),
+        "reflex_close_t": meta.get("reflex_close_t"),
+        "n_hold_steps": meta.get("n_hold_steps"),
+        "off_table": meta.get("off_table"),
+        "timing": meta.get("timing"),
+        # Asset identity (fixed per process; proves multi-worker diversity).
+        "frames": meta.get("frames"),
+        "cond_shift_m": meta.get("cond_shift_m"),
+        "hold_latch_t": meta.get("hold_latch_t"),
+        "hold_confirm_t": meta.get("hold_confirm_t"),
+        "n_est_invalid": meta.get("n_est_invalid"),
+        "b1_success": meta.get("b1_success"),
+        "b1_failure": meta.get("b1_failure"),
+        "target_source": meta.get("target_source"),
+        "robot_blank_cam": meta.get("robot_blank_cam"),
+        "instruction_target": meta.get("instruction_target"),
+        "named_object": meta.get("named_object"),
+        "pointing": meta.get("pointing"),
+        "went_to": meta.get("went_to"),
+        "tracker_on": meta.get("tracker_on"),
+        "replay_json": meta.get("replay_json"),
+        "state_dim": meta.get("state_dim"),
+        "language": meta.get("language"),
+        "language_scene": meta.get("language_scene"),
+        "sanity": meta.get("sanity"),
+        "distractor_category": meta.get("distractor_category"),
+        "distractor_pos": meta.get("distractor_pos"),
+        "init_pos": meta.get("init_pos"),
+        "init_vel": meta.get("init_vel"),
+        "close_gate": meta.get("close_gate"),
+        "close_gate_log": meta.get("close_gate_log"),
+        "track": meta.get("track"),
+        "ps_close": meta.get("ps_close"),
+        "ps_log": meta.get("ps_log"),
+        "asset_seed": meta.get("asset_seed"),
+        "category": meta.get("category"),
+        "container_category": meta.get("container_category"),
+        "usd": meta.get("usd"),
+        "container_usd": meta.get("container_usd"),
+        **diag,
+    }
+    if meta.get("conditioning_debug"):
+        rec["conditioning_debug"] = meta["conditioning_debug"]
+    if cond_path is not None:
+        rec["h5"] = str(cond_path)
+    # Append right away so a crash later does not lose finished trials.
+    with open(metrics_path, "a") as fp:
+        fp.write(dumps(rec) + "\n")
+
+    # --debug only: one stitched video per trial. File name has ok or the label.
+    if save_images and episode:
+        from sim.video import write_debug_mp4
+
+        fps = int(scene.cfg["static_camera"]["fps"])
+        tag = "ok" if ok else tax
+        mp4 = out_dir / f"eval_model_v{speed:.2f}_s{seed}_{tag}.mp4"
+        sv = meta.get("sanity") or {}
+        info = [
+            f"Task text fed: {meta.get('language')}",
+            f"Scene: {meta.get('category')} -> {meta.get('container_category')}",
+        ]
+        if sv.get("blank_cam", "none") != "none":
+            info.append(f"Model camera BLANKED: {sv['blank_cam']} (video shows real view)")
+        if sv.get("cond_vel") is not None:
+            info.append(f"v-hat overridden: {sv['cond_vel']} m/s")
+        if sv.get("gripper_state", "none") != "none":
+            info.append(f"Gripper state fed: {sv['gripper_state']}")
+        if meta.get("cond_shift_m"):
+            info.append(f"p-hat shifted: {meta['cond_shift_m']} m")
+        write_debug_mp4(dict(episode, overlay_info=info), mp4, fps=fps)
 
 
 def build_g1_report(summaries: list[dict], args, wall: float) -> dict:
@@ -2475,11 +2651,14 @@ def main() -> None:
     if args.cond_source == "filter" and bool(args.zero_conditioning):
         raise SystemExit("Choose only one of --zero-conditioning / --cond-source filter")
     try:
-        track_config_from_args(args)  # fail fast on a bad --track-* combination / noise file
+        # Built ONCE (fail fast on a bad --track-* combination / noise file); every episode
+        # uses this same object (eval_speed_bin reads args._track_cfg).
+        args._track_cfg = track_config_from_args(args)
     except (ValueError, TypeError, OSError) as ex:
         raise SystemExit(f"tracking flags: {ex}") from ex
+    args._consec_crashes = 0
     if (args.track_mode != "kalman" or args.require_valid_to_close == "on") and args.cond_source != "filter":
-        raise SystemExit("--track-mode fusion / --require-valid-to-close on need --cond-source filter")
+        raise SystemExit("--track-mode cv|handoff / --require-valid-to-close on need --cond-source filter")
     if (args.delta_est_bias or args.delta_est_jitter) and args.action_buffer != "on":
         # Only the timestamped buffer can absorb Δ − Δ_est; the plain queue plays
         # slot 0 regardless, so the Task 16 check would measure the wrong thing.
@@ -2508,14 +2687,12 @@ def main() -> None:
         args.delta = policy_look_ahead_s(cfg)
     logging.info("eval conditioning Δ=%.3f s (from %s)", args.delta, args.sim_cfg_file)
     args._close_time = gripper_close_time(cfg)
+    # handoff verdict looks one gripper close time ahead (same number as the whole stack).
+    args._track_cfg.verdict_lead_s = float(args._close_time[0])
     logging.info("overlays: reflex=%s action_buffer=%s latency=%.3f s gripper_close_time=%.3f s (%s)",
                  args.reflex, args.action_buffer, args.inject_latency_s, *args._close_time)
     if getattr(args, "device", None):
         cfg.setdefault("sim", {})["device"] = args.device
-    # --wrist-tilt-deg: rendered camera, expert depth lift and logs all read this.
-    from interfaces.wrist_cam import apply_tilt_override
-
-    apply_tilt_override(cfg, args.wrist_tilt_deg)
 
     args._replay = load_replay(args.replay_json, args.house_split) if args.replay_json else None
     if args._replay:
@@ -2545,16 +2722,36 @@ def main() -> None:
     logging.info("target source: %s (head %s)  blank_cam=%s policy_only=%s  instruction_target=%s",
                  args.target_source if args.cond_source == "filter" else "n/a (oracle)", args.pointing_head,
                  args.blank_cam, args.blank_cam_policy_only, args.instruction_target)
-    logging.info("tracking: mode=%s wrist=%s (%s) velocity=%s servo=%s (gap %.3f max %.3f) "
-                 "require_valid_to_close=%s noise=%s static_tracker=%s fast_head=%s repoint_after=%d",
-                 args.track_mode, args.wrist_track, args.wrist_tracker,
-                 args.velocity_source, args.wrist_servo, args.servo_gap_m, args.servo_max_m,
+    tc = args._track_cfg
+    logging.info("tracking: mode=%s wrist=%s (%s) require_valid_to_close=%s noise=%s static_tracker=%s "
+                 "fast_head=%s repoint_after=%d", args.track_mode, args.wrist_track, args.wrist_tracker,
                  args.require_valid_to_close, args.track_noise, args.static_tracker, args.fast_head_ckpt,
                  args.repoint_after)
+    if tc.mode == "handoff":
+        logging.info("handoff: align_tol=%.1f mm align_max=%.1f mm hist=%.3f s verdict_lead=%.3f s max_age=%.3f s "
+                     "top_margin=%s unfreeze_frames=%d close_gate_max_wait=%d", 1e3 * tc.align_tol_m,
+                     1e3 * tc.align_max_m, tc.align_hist_s, tc.verdict_lead_s, tc.verdict_max_age_s,
+                     tc.verdict_top_margin_m, tc.unfreeze_frames, int(args.close_gate_max_wait))
 
-    # Start a fresh metrics file so old trials do not mix into this run.
+    # One run_meta.json per output dir: git sha, argv/args, resolved tracking params, noise
+    # file text + sha256, wrist mount, checkpoint digests, versions. Never fatal.
+    try:
+        from eval.run_records import build_run_meta, write_run_meta
+
+        rm = build_run_meta(args, root=FORESIGHT_ROOT, track_cfg=args._track_cfg,
+                            mount=getattr(scene, "wrist_mount", None),
+                            checkpoints={"policy": args.checkpoint, "pointing_head": args.pointing_head,
+                                         "fast_head": args.fast_head_ckpt})
+        rm["warmup_frames"] = resolve_warmup_frames(args, args._track_cfg)
+        name = "run_meta.json" if not (args.resume and (out_dir / "run_meta.json").exists()) else \
+            f"run_meta_resume_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        logging.info("wrote %s", write_run_meta(out_dir, rm, name))
+    except Exception as ex:  # noqa: BLE001
+        logging.exception("run_meta.json failed (run continues): %s", ex)
+
+    # Start a fresh metrics file so old trials do not mix into this run (--resume keeps it).
     metrics_path = out_dir / "metrics.jsonl"
-    if metrics_path.exists():
+    if metrics_path.exists() and not args.resume:
         metrics_path.unlink()
 
     # ===== SPEED SWEEP =====
@@ -2565,16 +2762,25 @@ def main() -> None:
         if args._replay:
             args.episode_seeds = sorted(s for s, m in args._replay.items() if float(m["speed_m_s"]) == speed)
         summaries.append(eval_speed_bin(args, scene, policy, float(speed), metrics_path))
+        if summaries[-1].get("aborted"):
+            break
     wall = time.time() - wall0
     report = build_g1_report(summaries, args, wall)
-    report["c7"] = c7_summary([json.loads(x) for x in metrics_path.read_text().splitlines() if x.strip()])
+    from eval.run_records import outcome_summary, read_metrics
+
+    all_recs = read_metrics(metrics_path)
+    report["c7"] = c7_summary(all_recs)
+    report["outcomes"] = outcome_summary(all_recs)  # n_crashed, success over all / completed
+    report["aborted"] = next((s["aborted"] for s in summaries if s.get("aborted")), None)
     report_path = out_dir / "gate_g1_report.json"
     with open(report_path, "w") as fp:
-        json.dump(report, fp, indent=2)
+        json.dump(report, fp, indent=2, default=str)
     logging.info("Wrote %s", report_path)
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, default=str))
+    if report["aborted"]:
+        print(f"[foresight] RUN ABORTED: {report['aborted']}", flush=True)
     # Hard exit: Isaac can hang on normal shutdown. Everything is saved by now.
-    os._exit(0)
+    os._exit(3 if report["aborted"] else 0)
 
 
 if __name__ == "__main__":

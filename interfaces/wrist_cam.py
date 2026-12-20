@@ -20,17 +20,17 @@ Frames and conventions (state them, never guess):
     ``(cx, cy) = (W/2, H/2)``, same as ``perception.camera.PinholeCamera``.
     ``depth`` = distance along the optical axis (Isaac ``distance_to_image_plane``).
 
-Tilt (``wrist_camera.tilt_deg``, default 0):
-  Rotates the optical axis about the camera centre toward the TCP pinch point,
-  about ``axis = look × (tcp − cam)`` in panda_hand. With the default mount this is
-  +tilt about panda_hand −Y (= −tilt about the OpenGL camera +X), i.e. the view
-  pitches toward the fingers and the object (which sits low in the image,
-  v ≈ 326 of 360 just before close) moves up toward row ``cy``.
+Mount orientation is FIXED (2026-12-20, DESIGN_V3 §4.2): the yaml ``quat_wxyz`` is used
+  as is. A tilt option (pitching the optical axis toward the pinch point by 15 / 25 deg)
+  was tried and removed: at the last frames before close the object fills ~70 % of the
+  pad gap at tilt 0, 15 and 25 alike, tilt only moved it toward the image centre and
+  brought white pad into the bottom rows, and it made every geometric constant
+  tilt-dependent. A config that still sets ``wrist_camera.tilt_deg`` ≠ 0 is refused
+  (``WristMount.from_cfg``) so old yaml / meta can never silently change the geometry.
 """
 
 from __future__ import annotations
 
-import dataclasses
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -75,14 +75,6 @@ def quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     )
 
 
-def quat_axis_angle(axis: np.ndarray, angle_rad: float) -> np.ndarray:
-    """Quaternion (wxyz) of a right-handed rotation by ``angle_rad`` about ``axis``."""
-    a = np.asarray(axis, dtype=np.float64).reshape(3)
-    a = a / np.linalg.norm(a)
-    h = 0.5 * float(angle_rad)
-    return np.r_[np.cos(h), np.sin(h) * a]
-
-
 def _canon(q: np.ndarray) -> np.ndarray:
     """Unit quat with w ≥ 0 (q and −q are the same rotation; log one of them)."""
     q = np.asarray(q, dtype=np.float64).reshape(4)
@@ -107,7 +99,6 @@ class WristMount:
 
     pos_m: np.ndarray = field(default_factory=lambda: DEFAULT_WRIST_POS_M.copy())
     quat_wxyz: np.ndarray = field(default_factory=lambda: DEFAULT_WRIST_QUAT_WXYZ.copy())
-    tilt_deg: float = 0.0
     tcp_offset_m: np.ndarray = field(default_factory=lambda: DEFAULT_TCP_OFFSET_M.copy())
     width: int = 480
     height: int = 360
@@ -120,20 +111,23 @@ class WristMount:
 
     @classmethod
     def from_cfg(cls, cfg: dict[str, Any]) -> WristMount:
-        """``wrist_camera`` (lens, mount, tilt) + ``robot.tcp_offset`` from the sim yaml.
+        """``wrist_camera`` (lens, mount) + ``robot.tcp_offset`` from the sim yaml.
 
-        Square pixels: Isaac derives the vertical aperture from the aspect ratio,
+        A non-zero ``wrist_camera.tilt_deg`` (removed option, see the module docstring)
+        raises ValueError. Square pixels: Isaac derives the vertical aperture from the aspect ratio,
         so fy = fx = focal_length / horizontal_aperture · width (same as
         ``grasp_height.wrist_intrinsics`` and ``PinholeCamera.from_cfg``).
         """
         wc = cfg["wrist_camera"]
+        if float(wc.get("tilt_deg", 0.0) or 0.0) != 0.0:
+            raise ValueError(f"wrist_camera.tilt_deg={wc.get('tilt_deg')!r}: the wrist tilt option was removed "
+                             "(2026-12-20); the camera uses the yaml quat_wxyz. Delete tilt_deg from the config.")
         w, h = int(wc["width"]), int(wc["height"])
         f_px = float(wc["focal_length"]) / float(wc["horizontal_aperture"]) * w
         clip = wc["clipping_range"]
         return cls(
             pos_m=np.asarray(wc["pos"], dtype=np.float64).reshape(3),
             quat_wxyz=np.asarray(wc["quat_wxyz"], dtype=np.float64).reshape(4),
-            tilt_deg=float(wc.get("tilt_deg", 0.0)),
             tcp_offset_m=np.asarray(cfg["robot"]["tcp_offset"], dtype=np.float64).reshape(3),
             width=w,
             height=h,
@@ -156,28 +150,13 @@ class WristMount:
         return d
 
 
-def tilt_axis_hand(mount: WristMount) -> np.ndarray:
-    """Unit axis (panda_hand) that turns the base optical axis toward the TCP for +tilt."""
-    look = -quat_wxyz_to_rotmat(mount.quat_wxyz)[:, 2]  # OpenGL looks along −Z
-    to_tcp = np.asarray(mount.tcp_offset_m, np.float64) - np.asarray(mount.pos_m, np.float64)
-    axis = np.cross(look, to_tcp)
-    n = float(np.linalg.norm(axis))
-    if n < 1e-9:
-        raise ValueError("wrist camera already looks straight at the TCP; tilt axis undefined")
-    return axis / n
-
-
 def mount_quat_wxyz(mount: WristMount) -> np.ndarray:
-    """Camera orientation in panda_hand (OpenGL, wxyz) after the inward tilt.
+    """Camera orientation in panda_hand (OpenGL, wxyz): the yaml ``quat_wxyz`` (a copy).
 
-    tilt 0 → the yaml ``quat_wxyz`` returned unchanged (bit-identical spawn / math).
-    Otherwise q = q_tilt(axis_hand, +tilt) ⊗ q_base (axis expressed in the hand frame).
+    Kept as the ONE accessor every consumer uses (scene spawn, expert depth lift, logs,
+    labels), so the rendered view and the math can never disagree.
     """
-    base = np.asarray(mount.quat_wxyz, dtype=np.float64).reshape(4)
-    if float(mount.tilt_deg) == 0.0:
-        return base.copy()
-    q_t = quat_axis_angle(tilt_axis_hand(mount), np.deg2rad(float(mount.tilt_deg)))
-    return _canon(quat_mul(q_t, base))
+    return np.asarray(mount.quat_wxyz, dtype=np.float64).reshape(4).copy()
 
 
 # ----------------------------------------------------------------------------- pose
@@ -243,28 +222,21 @@ def project_points(
 
 def pinch_uv(mount: WristMount) -> np.ndarray:
     """Pixel (u, v) of the TCP pinch point. Constant: TCP and camera are both fixed
-    in the hand frame. Tilt 0 → about (240, 331); tilt atan(0.065/0.1034) → centre."""
+    in the hand frame. Default mount → about (240, 331), i.e. low in the image."""
     eye = np.array([1.0, 0.0, 0.0, 0.0])
     pose = wrist_cam_pose_world(np.zeros(3), eye, mount)
     uv, _ = project_points(np.zeros((1, 3)), pose, mount)
     return uv[0]
 
 
-def finger_depth_window(
-    mount: WristMount,
-    rows: tuple[float, float] = (0.70, 1.0),
-    cols: tuple[float, float] = (0.40, 0.60),
-) -> tuple[tuple[float, float], tuple[float, float]]:
-    """``gripper_depth_m`` window moved with the pinch point. Identical to the
-    given window at tilt 0 (the window was tuned for that view); for a tilted
-    mount it is shifted by the pinch point's pixel move and clipped to the image."""
-    if float(mount.tilt_deg) == 0.0:
-        return rows, cols
-    base = dataclasses.replace(mount, tilt_deg=0.0)
-    dv = (pinch_uv(mount)[1] - pinch_uv(base)[1]) / float(mount.height)
-    du = (pinch_uv(mount)[0] - pinch_uv(base)[0]) / float(mount.width)
-    clip = lambda a, b: (max(0.0, a), min(1.0, b))
-    return clip(rows[0] + dv, rows[1] + dv), clip(cols[0] + du, cols[1] + du)
+def pinch_depth_m(mount: WristMount) -> float:
+    """Depth (m, along the optical axis = Isaac ``distance_to_image_plane``) of the TCP pinch
+    point. Constant in the hand frame: 0.1034 m with the default mount (camera 65 mm
+    beside the hand axis, looking straight down it; the TCP is 103.4 mm below the hand).
+    The handoff height verdict compares the finger-window depth against this."""
+    eye = np.array([1.0, 0.0, 0.0, 0.0])
+    _, d = project_points(np.zeros((1, 3)), wrist_cam_pose_world(np.zeros(3), eye, mount), mount)
+    return float(d[0])
 
 
 def project_box(
@@ -382,9 +354,3 @@ def visible_fraction(
     near = float(depth_centre) - float(radius_m) - float(tol_m)
     occluded = np.isfinite(crop) & (crop < near)
     return float(1.0 - occluded.mean())
-
-
-def apply_tilt_override(cfg: dict[str, Any], tilt_deg: float | None) -> None:
-    """CLI ``--wrist-tilt-deg``: set ``wrist_camera.tilt_deg`` in place (None = keep yaml)."""
-    if tilt_deg is not None:
-        cfg["wrist_camera"]["tilt_deg"] = float(tilt_deg)
