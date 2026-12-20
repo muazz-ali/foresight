@@ -23,10 +23,20 @@ ENCODER_STRIDE = 4  # enc: two stride-2 convs; dec upsamples ×4 back to the cro
 
 
 def crop(img: np.ndarray, cu: float, cv: float, size: int) -> tuple[np.ndarray, np.ndarray]:
-    """size×size crop centred near (cu, cv); zero padding outside. Returns crop, origin (x0, y0)."""
+    """size×size crop centred near (cu, cv); zero padding outside. Returns crop, origin (x0, y0).
+
+    Always ``size×size``, even when the centre is far outside the image. Closed-loop
+    tracking can drift off the frame; a short crop would crash the net concat.
+    Call with the image, the centre pixel, and the crop side length.
+    """
     x0, y0 = int(round(cu)) - size // 2, int(round(cv)) - size // 2
-    pad = np.pad(img, ((size, size), (size, size), (0, 0)))
-    out = pad[y0 + size: y0 + 2 * size, x0 + size: x0 + 2 * size]
+    # Copy the overlapping image patch into a zero canvas so the output shape never shrinks.
+    out = np.zeros((size, size) + img.shape[2:], dtype=img.dtype)
+    h, w = img.shape[:2]
+    xs0, ys0 = max(x0, 0), max(y0, 0)
+    xs1, ys1 = min(x0 + size, w), min(y0 + size, h)
+    if xs1 > xs0 and ys1 > ys0:
+        out[ys0 - y0: ys1 - y0, xs0 - x0: xs1 - x0] = img[ys0:ys1, xs0:xs1]
     return out, np.array([x0, y0], dtype=np.float64)
 
 

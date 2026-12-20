@@ -337,8 +337,19 @@ def finger_mask(mount: WristMount, gripper_width: float | None = None) -> np.nda
     return m
 
 
+# A lost track can predict a huge box / radius. Building that grid OOMs
+# (scout dual_cv: 137681×137680). Real boxes on 480×360 stay far below this.
+_MAX_GRID_SPAN = 4096
+
+
 def _visible_grid(h: int, w: int, mask: np.ndarray | None, u0: int, u1: int, v0: int, v1: int):
-    """Index grids over [v0,v1]×[u0,u1] (may exceed the image) + in-image & unmasked flags."""
+    """Index grids over [v0,v1]×[u0,u1] (may exceed the image) + in-image & unmasked flags.
+
+    Empty grids when the window is inverted or wider than ``_MAX_GRID_SPAN``.
+    """
+    if u1 < u0 or v1 < v0 or (u1 - u0) > _MAX_GRID_SPAN or (v1 - v0) > _MAX_GRID_SPAN:
+        z = np.zeros((0,), dtype=np.int64)
+        return z, z, z.astype(bool)
     vv, uu = np.mgrid[v0 : v1 + 1, u0 : u1 + 1]
     inimg = (uu >= 0) & (uu < w) & (vv >= 0) & (vv < h)
     vis = inimg.copy()
@@ -360,8 +371,11 @@ def box_visible_fraction(box, mask: np.ndarray, *, image_shape: tuple[int, int] 
     v0, v1 = int(np.ceil(b[1] - b[3])), int(np.floor(b[1] + b[3]))
     if u1 < u0 or v1 < v0:
         return float("nan")
+    # Huge / exploded boxes count as not visible (do not allocate the grid).
+    if (u1 - u0) > _MAX_GRID_SPAN or (v1 - v0) > _MAX_GRID_SPAN:
+        return 0.0
     _, _, vis = _visible_grid(h, w, mask, u0, u1, v0, v1)
-    return float(vis.mean())
+    return float(vis.mean()) if vis.size else float("nan")
 
 
 def _disk_visible(uv, r: float, h: int, w: int, mask: np.ndarray | None):
@@ -377,6 +391,8 @@ def disk_visible_fraction(uv, r_px: float, mask: np.ndarray | None, shape: tuple
     """Share of a disk of radius ``r_px`` at ``uv`` in the image and not masked."""
     if not np.all(np.isfinite(uv)) or not np.isfinite(r_px) or r_px <= 0:
         return float("nan")
+    if float(r_px) > _MAX_GRID_SPAN:
+        return 0.0
     _, _, vis = _disk_visible(uv, r_px, shape[0], shape[1], mask)
     return float(vis.mean()) if vis.size else float("nan")
 

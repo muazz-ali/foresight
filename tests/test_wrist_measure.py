@@ -169,6 +169,8 @@ def test_box_visible_fraction():
     assert box_visible_fraction([50, 50, 10, 10], mask) == pytest.approx(11 / 21)
     assert box_visible_fraction([95, 50, 10, 10], np.zeros((100, 100), bool)) == pytest.approx(15 / 21)
     assert np.isnan(box_visible_fraction([np.nan, 1, 1, 1], mask))
+    # A lost-track box must not allocate a giant grid.
+    assert box_visible_fraction([0.0, 0.0, 1.0e5, 1.0e5], np.zeros((100, 100), bool)) == 0.0
 
 
 def test_truncated_centroid_correction():
