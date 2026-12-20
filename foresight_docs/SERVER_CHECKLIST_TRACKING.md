@@ -256,7 +256,11 @@ CHECKPOINT=<ckpt> POINTING_HEAD=<head.pt> OUT=<abs>/data/eval/handoff_scout TRIA
   ARMS="hsv_kalman hsv_cv handoff" TRACK_NOISE=<noise.yaml> DEVICE=cuda:0 \
   bash eval/launch_tracking_ablation.sh
 python eval/summarize_tracking.py <abs>/data/eval/handoff_scout/*/ --common-seeds --blind-from-h5
+python eval/summarize_tracking.py <abs>/data/eval/handoff_scout/*/ --common-seeds --blind-from-h5 --by-speed
 ```
+
+Server-agent run (verify only, report list, stop conditions):
+[`ISAAC_CHECK_HANDOFF.md`](ISAAC_CHECK_HANDOFF.md).
 
 | Column / log | Look for |
 |---|---|

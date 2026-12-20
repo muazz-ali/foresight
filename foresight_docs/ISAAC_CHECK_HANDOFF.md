@@ -1,29 +1,118 @@
 # Isaac check: sequential handoff (2026-12-20 cleanup)
 
-Short go / no-go list for the first Isaac run after the 2026-12-20 cleanup. The cleanup removed
-parallel fusion, the wrist servo, the Kalman-velocity arm, wrist tilt and the wrist `too_close` rule;
-it renamed mode `fusion` to `cv` and added handoff logging.
-The full procedure is [`SERVER_CHECKLIST_TRACKING.md`](SERVER_CHECKLIST_TRACKING.md); the step numbers below point there.
-Gate numbers come from [`DESIGN_V3.md`](DESIGN_V3.md) §4.2–4.3 and [`GATES.md`](GATES.md).
-Everything below is **offline-verified only** (pytest + synthetic renders), never run in Isaac.
+This is the first Isaac run after commit `8c3b468`. That commit:
+- removed parallel fusion, the wrist servo, the Kalman-velocity arm, wrist tilt and the wrist `too_close` rule;
+- renamed mode `fusion` to `cv`;
+- added handoff logging.
 
-| # | Check | How | Pass | Stop |
-|---|---|---|---|---|
-| 1 | Tests with torch + cv2 | Checklist Step 1 (`tests/test_cv_fit.py` replaces `test_fusion.py`) | all pass, 0 skipped | any fail / skip |
-| 2 | Old config refused | `sim/cfg/*.yaml` and any local yaml: no `wrist_camera.tilt_deg` ≠ 0; a noise file uses key `fit` (not `fuser`) | starts cleanly | `ValueError` naming tilt / `fuser` → fix the file, not the code |
-| 3 | Wrist pose + label in Isaac | Checklist Step 3 (fixed mount, `run_mode2.py --save-images`) | `wrist_cam_z` moves; red box on the target in the last frames; expert success unchanged | box off / mirrored |
-| 4 | Default path unchanged (W0) | Checklist Step 7 | `conditioning`, `action_pos`, `gripper` identical to pre-change (or ≤ run-to-run noise) | larger difference |
-| 5 | Handoff smoke | `ARMS="handoff" TRIALS=1 SPEEDS="0.20" DEBUG=1 bash eval/launch_tracking_ablation.sh` | no traceback; log has a `handoff episode seed=…` line; `track.summary.timeline` has `first_wrist_hit` → `freeze` → `align_start` | traceback, or no `freeze` event |
-| 6 | Leak guard | episode meta `track.summary` | `n_fit_push_frozen` = 0 and no `handoff invariant broken` ERROR in the log | any > 0 |
-| 7 | Freeze source | `freeze_reason` per episode (`summarize_tracking.py` column `freeze@wrist`) | mostly `wrist_track` (the wrist took over before the static blind, median 0.667 s) | `freeze@wrist` = 0 → wrist acquires too late (`trk_wrist_reason_code`, `handoff_gap_m`) |
-| 8 | Close verdict | `verdict ok` rate, `close_gate_timeout_rate`, `track.valid_close_log` | verdict ok > 0; timeouts explained by `verdict` (`misaligned` / `too_high` / `no_depth` / `stale` / `clipped` / `no_wrist`) | verdict ok = 0 (every close timed out) |
-| 9 | Height verdict | `trk_finger_depth_m` vs `summary.verdict_depth_m` (pinch 0.1034 m − 5 mm) | `too_high` rare | `too_high` dominates → compare grasp height before touching `verdict_top_margin_m` |
-| 10 | Scout, same seeds | Checklist Step 9b: `ARMS="hsv_kalman hsv_cv handoff" TRIALS=20`, then `summarize_tracking.py … --common-seeds --blind-from-h5` | `anchor@close` p95 below `hsv_cv` `est_err_at_close` p95; success not lower | n = 20 is a scout only: claims need n ≥ 80 per cell |
+Up to now everything is **offline-verified only** (pytest + synthetic renders).
 
-Debugging one bad episode: checklist Step 9b, "Debugging one bad episode" (log line → timeline →
-per-frame codes → `tools/diag/wrist_track_error.py`).
+**Rule for the server agent: verify only, implement nothing.** Do not change code, configs,
+thresholds or tests, and do not try fixes. Run the steps, fill in the report and stop at the
+first stop condition. Send back the outputs listed below. The parent conversation decides
+and fixes.
 
-Known untested paths (checklist "Known residual risks"):
+Full procedure and column meanings: [`SERVER_CHECKLIST_TRACKING.md`](SERVER_CHECKLIST_TRACKING.md)
+(Steps 1, 8, 9b). Gate numbers come from [`DESIGN_V3.md`](DESIGN_V3.md) §4.2–4.3 and
+[`GATES.md`](GATES.md); do not quote them from memory.
+
+Common environment:
+
+```bash
+CK="CHECKPOINT=<ckpt> POINTING_HEAD=<head.pt> TRACK_NOISE=<noise.yaml> DEVICE=cuda:0"
+```
+
+## 1. Tests (torch + cv2 present)
+
+```bash
+PYTHONPATH=. python -m pytest -q -rs \
+  tests/test_wrist_cam.py tests/test_cv_fit.py tests/test_wrist_measure.py \
+  tests/test_track_runtime.py tests/test_fast_head_runtime.py tests/test_eval_track_wiring.py \
+  tests/test_eval_runtime_contract.py tests/test_eval_overlays.py tests/test_eval_pointing.py \
+  tests/test_occlusion_gate.py tests/test_convert_alignment.py tests/test_claim_labels.py
+```
+
+- **Pass:** all pass, **0 skipped** (`-rs` lists skips; `test_eval_track_wiring.py` skips without torch).
+- **Stop:** any failure or skip. Send back the full pytest output.
+
+## 2. Handoff smoke (1 episode)
+
+```bash
+env $CK OUT=<abs>/data/eval/handoff_smoke ARMS="handoff" TRIALS=1 SPEEDS="0.20" DEBUG=1 \
+  bash eval/launch_tracking_ablation.sh
+```
+
+- **Pass:**
+  - exit code 0 and no traceback in `<OUT>/logs/handoff.log`;
+  - `frames_wrist_track > 0` (summary table or `track.summary.frames_wrist_track`);
+  - the debug MP4 looks sane: the wrist box sits on the target in the last frames, and the hand
+    closes on the object;
+  - the log has one `handoff episode seed=…` INFO line;
+  - `track.summary.timeline` has `first_wrist_hit` → `freeze` → `align_start`.
+- **Stop:** a traceback, `frames_wrist_track = 0`, or no `freeze` event.
+
+## 3. Scout (n = 20, same seeds for every arm)
+
+```bash
+env $CK OUT=<abs>/data/eval/handoff_scout ARMS="hsv_kalman hsv_cv handoff" TRIALS=20 \
+  bash eval/launch_tracking_ablation.sh
+python eval/summarize_tracking.py <abs>/data/eval/handoff_scout/*/ --common-seeds --blind-from-h5 \
+  --json <abs>/data/eval/handoff_scout/summary_common.json
+python eval/summarize_tracking.py <abs>/data/eval/handoff_scout/*/ --common-seeds --blind-from-h5 --by-speed \
+  --json <abs>/data/eval/handoff_scout/summary_common_by_speed.json
+```
+
+The launcher gives every arm the same `SEED`. `--common-seeds` keeps only the (speed, seed)
+episodes that completed in every arm. n = 20 is a scout: claims need n ≥ 80 per cell.
+
+## 4. Numbers to report (per arm, and per arm × speed)
+
+From `summary_common.json` / `summary_common_by_speed.json`:
+
+| Report | Column |
+|---|---|
+| success, b1 success | `success`, `b1_success` |
+| p̂ error at close, median / p95 | `est_err_at_close_med_mm`, `est_err_at_close_p95_mm` |
+| where the arm actually aimed | `anchor@close mm` (`anchor_err_at_close_med_mm`) |
+| wrist took over before the static blind | `freeze@wrist` (`freeze_by_wrist_rate`) |
+| close got a wrist verdict | `verdict ok` (`verdict_ok_rate`) |
+| first close timed out at the gate | `close_gate_timeout_rate` |
+| longest blind per episode, p95 | `max_blind_p95_s` |
+| aimed nearer a distractor | `wrong_object_rate` |
+
+`anchor@close`, `freeze@wrist`, `verdict ok` and `close_gate_timeout_rate` are handoff-only
+columns; they are empty for `hsv_*`. Paste both tables as printed (text), plus the two json files.
+
+## 5. Stop conditions
+
+Stop the run and report at once if any of these holds:
+
+- `freeze@wrist = 0` (the wrist never took over before the blind);
+- `verdict ok = 0` (every close timed out at the gate);
+- any episode has `track.summary.n_fit_push_frozen > 0`, or the log has a `handoff invariant broken` ERROR line.
+
+## 6. Bad episodes: send back, do not fix
+
+Pick up to 3 bad handoff episodes: failed, `est_err_at_close` > 10 mm, or a close-gate
+timeout. For each one, send back:
+
+1. Its `handoff episode seed=… v=…` INFO line from `<OUT>/logs/handoff.log`, plus its
+   `valid-to-close …` lines.
+2. Its episode meta `track.summary.timeline`, plus `freeze_reason`, `phase_frames`,
+   `freeze_code_frames` and `verdict_code_frames`.
+3. The output of the diagnostic tool on the handoff arm:
+
+```bash
+PYTHONPATH=. python tools/diag/wrist_track_error.py <abs>/data/eval/handoff_scout/handoff \
+  --json <abs>/data/eval/handoff_scout/wrist_track_error.json
+```
+
+Send the printed text plus the json. **Do not** change code, thresholds or the noise file
+based on these outputs.
+
+## Known untested paths
+
+These have never run on real data, so read their failures as information, not as a reason to patch:
 - the cv2 `WristBlobTracker`, which is the launcher default;
 - the torch learned tracker;
 - every noise default, all of which are placeholders.
