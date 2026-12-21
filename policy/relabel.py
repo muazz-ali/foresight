@@ -83,6 +83,7 @@ class HoldLatch:
         self.close_t0: float | None = None  # send time of the first closed command in this run
         self.last_closed_t: float | None = None  # send time of the newest closed command
         self.anchor: np.ndarray | None = None
+        self.hold_H_anchor: np.ndarray | None = None
         self.v_latch: np.ndarray | None = None
         self.t_latch: float | None = None
         self.t_hold: float | None = None
@@ -99,7 +100,7 @@ class HoldLatch:
         if float(grip_open) >= 0.5:
             self.close_t0 = self.last_closed_t = None
             if not self.held:
-                self.anchor = self.v_latch = self.t_latch = None
+                self.anchor = self.hold_H_anchor = self.v_latch = self.t_latch = None
             return
         if self.close_t0 is None:
             self.close_t0 = float(t)
@@ -147,6 +148,10 @@ class HoldLatch:
         )
         if closed_long and dist_ok and gap_ok:
             self.t_hold = float(t)
+            if p_obj is not None:
+                self.hold_H_anchor = np.asarray(p_obj, dtype=np.float64).reshape(3).copy()
+            elif self.anchor is not None:
+                self.hold_H_anchor = self.anchor + seg_vec
         return self.held
 
     def cond(self) -> np.ndarray | None:
@@ -171,6 +176,10 @@ def anchors_for_chunk(
     frames_to_latch: np.ndarray | float,
     ticks: np.ndarray,
     dt: float = DEFAULT_DT_S,
+    *,
+    coast_to_hold: bool = False,
+    frames_to_hold: np.ndarray | float | None = None,
+    hold_pos: np.ndarray | None = None,
 ) -> np.ndarray:
     """Anchor ``a_k`` for label slots (§4.1 item 6). Broadcasts over leading dims.
 
@@ -188,13 +197,15 @@ def anchors_for_chunk(
     """
     p = np.asarray(p, dtype=np.float64)[..., None, :]
     v = np.asarray(v, dtype=np.float64)[..., None, :]
-    hold = np.asarray(hold_anchor, dtype=np.float64)[..., None, :]
-    ftl = np.asarray(frames_to_latch, dtype=np.float64)[..., None]
+    frozen_src = hold_pos if (coast_to_hold and hold_pos is not None) else hold_anchor
+    cutoff_src = frames_to_hold if (coast_to_hold and frames_to_hold is not None) else frames_to_latch
+    hold = np.asarray(frozen_src, dtype=np.float64)[..., None, :]
+    cutoff = np.asarray(cutoff_src, dtype=np.float64)[..., None]
     ticks = np.asarray(ticks, dtype=np.float64)
     lead = ticks * float(dt)
     xy = p[..., 0:2] + v[..., 0:2] * lead[..., None]
     free = np.concatenate([xy, np.broadcast_to(p[..., 2:3], xy.shape[:-1] + (1,))], axis=-1)
-    return np.where((ticks < ftl)[..., None], free, hold)
+    return np.where((ticks < cutoff)[..., None], free, hold)
 
 
 def cond_for_sample(

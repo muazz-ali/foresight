@@ -28,7 +28,7 @@ from torch.utils.data import Dataset
 
 from interfaces.config import policy_aug_defaults
 from interfaces.state import ObjectState, conditioning_vector
-from policy.features import CONDITIONING_DIM, DELTA_EST_NAME, PROPRIO_DIM, STATE_DIM
+from policy.features import CONDITIONING_DIM, DELTA_EST_NAME, HOLD_NEVER, PROPRIO_DIM, STATE_DIM
 from policy.relabel import anchors_for_chunk, cond_for_sample
 
 
@@ -88,6 +88,8 @@ class AugConfig:
     label_shift: bool = True
     chunk_size: int = 25
     dt: float = 1.0 / 30.0
+    # Phase B Q1: coast forecast action anchors through L..H-1 and freeze at object pose at H.
+    anchor_coast_to_hold: bool = False
 
     def shift_steps_range(self) -> tuple[int, int]:
         """Δ range in whole control ticks (inclusive)."""
@@ -270,6 +272,25 @@ class PolicyDataset(Dataset):
         self.apply_aug = bool(apply_aug)
         if self.aug.action_frame == "forecast" and not self.aug.label_shift:
             raise ValueError("action_frame='forecast' needs label_shift (the §4.1 shift + latch/hold rule)")
+        # Precompute per-episode object position at hold frame H when anchor_coast_to_hold is enabled.
+        self._hold_pos_by_ep: dict[int, np.ndarray] = {}
+        if self.aug.anchor_coast_to_hold and hasattr(base, "hf_dataset") and hasattr(base, "episode_data_index"):
+            hf = base.hf_dataset
+            edi = base.episode_data_index
+            if "observation.oracle_state" in hf.column_names and "observation.frames_to_hold" in hf.column_names:
+                fth_col = hf["observation.frames_to_hold"]
+                n_eps = len(edi["from"])
+                for e in range(n_eps):
+                    fr = int(edi["from"][e])
+                    to = int(edi["to"][e])
+                    fth0 = float(np.asarray(fth_col[fr], dtype=np.float64).reshape(-1)[0])
+                    if fth0 < HOLD_NEVER * 0.5:
+                        h_row = fr + int(round(fth0))
+                        if fr <= h_row < to:
+                            o_h = np.asarray(hf["observation.oracle_state"][h_row], dtype=np.float64).reshape(-1)
+                            self._hold_pos_by_ep[e] = o_h[0:3].copy()
+                            continue
+                    self._hold_pos_by_ep[e] = np.full(3, np.nan, dtype=np.float64)
 
     def __len__(self) -> int:
         return len(self.base)
@@ -373,7 +394,29 @@ class PolicyDataset(Dataset):
                 act[..., 0:3] -= torch.as_tensor(ee_clean, dtype=torch.float32)
             elif aug.action_frame == "forecast":
                 # d_k = u_m − a_k (§4.1 item 6, clean oracle anchors).
-                anchors = anchors_for_chunk(p, v, hold, ftl, shift + np.arange(act.shape[0]), aug.dt)
+                if aug.anchor_coast_to_hold:
+                    hold_pos = None
+                    ep_idx_raw = item.get("episode_index")
+                    if ep_idx_raw is not None:
+                        ep_i = int(ep_idx_raw.item() if isinstance(ep_idx_raw, torch.Tensor) else ep_idx_raw)
+                        hold_pos = self._hold_pos_by_ep.get(ep_i)
+                    if hold_pos is None and "observation.hold_pos" in item:
+                        hold_pos = _last_np(item["observation.hold_pos"])[0:3]
+                    if hold_pos is None:
+                        o_raw = item["observation.oracle_state"]
+                        o_arr = o_raw.detach().cpu().numpy() if isinstance(o_raw, torch.Tensor) else np.asarray(o_raw)
+                        if o_arr.ndim == 2 and fth < HOLD_NEVER * 0.5:
+                            h_rel = int(round(fth))
+                            if 0 <= h_rel < o_arr.shape[0]:
+                                hold_pos = np.asarray(o_arr[h_rel, 0:3], dtype=np.float64)
+                    if hold_pos is None:
+                        hold_pos = np.full(3, np.nan, dtype=np.float64) if fth >= shift + act.shape[0] else hold
+                    anchors = anchors_for_chunk(
+                        p, v, hold, ftl, shift + np.arange(act.shape[0]), aug.dt,
+                        coast_to_hold=True, frames_to_hold=fth, hold_pos=hold_pos,
+                    )
+                else:
+                    anchors = anchors_for_chunk(p, v, hold, ftl, shift + np.arange(act.shape[0]), aug.dt)
                 act[:, 0:3] -= torch.as_tensor(anchors, dtype=torch.float32)
             else:
                 raise ValueError(f"action_frame must be abs|delta|forecast, got {aug.action_frame!r}")
@@ -533,7 +576,8 @@ def frame_stats(
         n += m
     D = {c: np.concatenate(v) for c, v in data.items()}
     S, C, A = D["observation.state"], D["observation.conditioning"], D["action"]
-    end = np.concatenate(ep_start) + np.concatenate(ep_len)  # one past the episode's last frame
+    ep_start_arr = np.concatenate(ep_start)
+    end = ep_start_arr + np.concatenate(ep_len)  # one past the episode's last frame
 
     def _summ(x: np.ndarray, floor: float = 1e-6) -> dict:
         return {
@@ -578,7 +622,16 @@ def frame_stats(
         if action_frame == "delta":
             base = np.where((s >= 1)[:, None], A[np.minimum(t + s - 1, end[t] - 1), 0:3], S[t, 0:3])
         elif action_frame == "forecast":
-            base = anchors_for_chunk(O[t, 0:3], O[t, 3:6], H[t], FL[t], (s + k)[:, None], aug.dt)[:, 0]
+            if aug.anchor_coast_to_hold:
+                h_idx = np.rint(t + FH[t]).astype(np.int64)
+                has_hold = (FH[t] < HOLD_NEVER * 0.5) & (h_idx >= ep_start_arr[t]) & (h_idx < end[t])
+                h_pos = np.where(has_hold[:, None], O[np.clip(h_idx, 0, len(O) - 1), 0:3], np.nan)
+                base = anchors_for_chunk(
+                    O[t, 0:3], O[t, 3:6], H[t], FL[t], (s + k)[:, None], aug.dt,
+                    coast_to_hold=True, frames_to_hold=FH[t], hold_pos=h_pos,
+                )[:, 0]
+            else:
+                base = anchors_for_chunk(O[t, 0:3], O[t, 3:6], H[t], FL[t], (s + k)[:, None], aug.dt)[:, 0]
         else:
             raise ValueError(f"action_frame must be abs|delta|forecast, got {action_frame!r}")
         d = A[m[ok]].copy()

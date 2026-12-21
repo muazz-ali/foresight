@@ -1325,6 +1325,7 @@ def run_episode_policy(
     # Forecast checkpoint with --forecast-rel off: anchors fixed at plan time (no re-anchor).
     anchor_rel = bool(sanity.get("forecast_rel"))
     forecast_ckpt = frames.get("action_frame") == "forecast"
+    anchor_coast_to_hold = bool(frames.get("anchor_coast_to_hold", False))
     meta["anchor_at_run"] = anchor_rel
     # 14-D state = [8 proprio | 5 cond | Δ_est]; legacy 13-D checkpoints have no Δ_est slot.
     from policy.features import STATE_DIM
@@ -1504,6 +1505,9 @@ def run_episode_policy(
             latch_velocity=None if hold.held else hold.v_latch,
         )
         aux["est"], aux["hold_anchor"] = last_est, hold.anchor  # plan-time anchors (re-anchor off)
+        aux["step_hold_anchor"] = (
+            (hold.hold_H_anchor if hold.held else None) if anchor_coast_to_hold else hold.anchor
+        )
         # Latency: the policy plans from the observation lat_steps ago
         # (clamped to the first frame at episode start). L=0: this frame.
         # Keep t_c / Δ_est / applied with the batch so a delayed plan still
@@ -1568,7 +1572,7 @@ def run_episode_policy(
                 if est_obs is None:
                     raise RuntimeError("forecast checkpoint: no object estimate to anchor the plan")
                 fc = np.stack([runtime_anchor(est_obs, float(t_obs) + float(d_est) + k * dt,
-                                              aux_used["hold_anchor"]) for k in range(chunk.shape[0])])
+                                              aux_used.get("step_hold_anchor", aux_used["hold_anchor"])) for k in range(chunk.shape[0])])
                 chunk = action_from_model(chunk, ee_plan, "forecast", forecasts=fc)
             else:
                 chunk_frame = "abs" if anchor_rel else frames.get("action_frame", "abs")
@@ -1602,11 +1606,16 @@ def run_episode_policy(
         now_t = t_c
         # Overlays and v̂ FF read the same estimate as the policy (None = none yet).
         ref_state = last_est
-        if anchor_rel and act_np is not last_act and (ref_state is not None or hold.latched):
+        frozen_anchor = (
+            (hold.hold_H_anchor if hold.held else None)
+            if anchor_coast_to_hold
+            else hold.anchor
+        )
+        if anchor_rel and act_np is not last_act and (ref_state is not None or frozen_anchor is not None):
             # d_k + anchor for the moment this slot runs: newest estimate (wrist alignment
-            # anchor when active), or the hold anchor.
+            # anchor when active), or the hold anchor (at H if anchor_coast_to_hold else at L).
             act_np = np.asarray(act_np, dtype=np.float64).reshape(-1).copy()
-            anchor_k = runtime_anchor(anchor_src, now_t, hold.anchor)
+            anchor_k = runtime_anchor(anchor_src, now_t, frozen_anchor)
             log["d_k"].append(act_np[0:3].copy())
             log["anchor"].append(anchor_k.copy())
             act_np[0:3] += anchor_k
@@ -2102,6 +2111,7 @@ def run_episode_policy(
     meta["hold_latch_t"] = hold.t_latch
     meta["hold_confirm_t"] = hold.t_hold
     meta["hold_anchor"] = None if hold.anchor is None else hold.anchor.tolist()
+    meta["hold_H_anchor"] = None if hold.hold_H_anchor is None else hold.hold_H_anchor.tolist()
     meta["n_est_invalid"] = int(n_est_invalid)
     meta["went_to"] = went_to(episode, meta)
     meta["tracker_on"] = tracker_on(episode, meta)

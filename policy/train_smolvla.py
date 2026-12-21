@@ -283,6 +283,7 @@ def train(args: argparse.Namespace) -> Path:
         label_shift=claim,
         chunk_size=int(args.chunk_size),
         dt=1.0 / fps,
+        anchor_coast_to_hold=bool(args.anchor_coast_to_hold),
     )
     extra = aug.extra_action_steps()
     if extra:
@@ -372,6 +373,7 @@ def train(args: argparse.Namespace) -> Path:
         "delta_min": args.delta_min,
         "delta_max": args.delta_max,
         "label_shift": claim,
+        "anchor_coast_to_hold": bool(args.anchor_coast_to_hold),
         "state_dim": STATE_DIM,  # 8 proprio + 5 cond + Δ_est (policy/features.py)
         "contract": "DESIGN_V3 §4.1 2026-12-19",
         "val_split": "file" if args.split_file else args.val_split,
@@ -617,6 +619,13 @@ def main() -> None:
         choices=["abs", "delta", "forecast"],
         default="forecast",
         help="forecast: d_k = u − a_k (§4.1 anchor rule); delta: moves from the hand; abs: world",
+    )
+    p.add_argument(
+        "--anchor-coast-to-hold",
+        action="store_true",
+        default=False,
+        help="Phase B Q1: coast forecast action anchors until hold confirmed (H) and freeze at object pos at H "
+        "(instead of freezing at close latch L).",
     )
     p.add_argument(
         "--claim-labels",
