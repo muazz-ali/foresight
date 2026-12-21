@@ -58,7 +58,7 @@ Do these in order; each is a step of
 - [ ] T6. **Tracking ablation**: scout n = 20, then n ≥ 80 for the arms that survive
   (`eval/launch_tracking_ablation.sh`). First the default-path regression gate (GATES §2b).
 - [x] T7. ~~Wrist servo comparison~~: servo and `dual_*` arms removed 2026-12-20.
-- [ ] T7a. **Pad-timing sweep (before T7b)**: every Mode 2 object × speed, `hsv_cv` + `handoff`,
+- [x] T7a. **Pad-timing sweep (before T7b)** (done 2026-12-21; `free` hand input chosen, DESIGN_V3 §4.1.4): every Mode 2 object × speed, `hsv_cv` + `handoff`,
   `--force-target`; `tools/diag/pad_timing.py` gives when the object is centred / between the
   pads vs the first close and what each camera had then (ISAAC_CHECK_HANDOFF Task 0). The
   first smoke lost the wrist 2 s before the close (`margin`, 25° noise file on the fixed

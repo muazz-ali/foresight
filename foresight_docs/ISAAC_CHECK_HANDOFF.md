@@ -25,6 +25,59 @@ t = 0.67 s with the object still 64 mm off the pinch, lost it at 0.97 s, and was
 
 **Do Task 0 first.** Steps 2–6 wait until the switch rule is updated from its numbers.
 
+**2026-12-21: Task 0 done** with `action_v1` and again with the 20k `hand_xy_input` checkpoints
+(`data/eval/pad_timing_v5_free_20k`, `_v3_hand_20k`). `free` was chosen (DESIGN_V3 §4.1.4). The
+parent decided to run **T7b with the current switch rule** (it is the measurement, not a fix).
+Run the T7b section below; then §4–§6 for the report, stop rules and bad episodes.
+
+## T7b. Sequential handoff vs static only (scout n = 20, fresh seeds)
+
+Same machine rule: verify only, no code or config edits. Run §1 (tests) first.
+
+```bash
+cd <abs>/foresight
+CK="CHECKPOINT=runs/pilot/action_v5_free_20k/checkpoint_020000 POINTING_HEAD=runs/pointing/seen_v1/pointing_head.pt"
+T7B=<abs>/data/eval/t7b_free20k_s12000
+# GPU 0: the method, then the diagnostic arm. GPU 1: both static-only arms. Run the two lines in parallel.
+( env $CK DEVICE=cuda:0 OUT=$T7B ARMS="handoff" SEED=12000 TRIALS=20 EXTRA="--claim-timing on" \
+    bash eval/launch_tracking_ablation.sh
+  env $CK DEVICE=cuda:0 OUT=${T7B}_coast2s ARMS="hsv_cv" SEED=12000 TRIALS=20 EXTRA="--claim-timing on" \
+    TRACK_NOISE=<abs>/foresight/tools/diag/track_coast_2s.yaml bash eval/launch_tracking_ablation.sh ) \
+  > ${T7B}_gpu0.out 2>&1 &
+( env $CK DEVICE=cuda:1 OUT=$T7B ARMS="hsv_cv hsv_kalman" SEED=12000 TRIALS=20 EXTRA="--claim-timing on" \
+    bash eval/launch_tracking_ablation.sh ) > ${T7B}_gpu1.out 2>&1 &
+wait
+```
+
+Seeds = `SEED + 1000·speed + i`: 12000–12019, 12100–12119, 12150–12169, 12200–12219 (no overlap
+with Task 0's 9000–9202). Default close gate (no `--close-gate-max-wait 0`), no `--force-target`:
+the pointing head picks the target, distractors on (Mode 2 cfg).
+
+After both finish (the per-launcher `summary.json` only covers its own arms, so summarise here):
+
+```bash
+PY=/home/gpuadmin/anaconda3/envs/dynamicVLA_isaac/bin/python
+PYTHONPATH=. $PY eval/summarize_tracking.py $T7B/handoff $T7B/hsv_cv $T7B/hsv_kalman --common-seeds --blind-from-h5 \
+  --json $T7B/summary_common.json
+PYTHONPATH=. $PY eval/summarize_tracking.py $T7B/handoff $T7B/hsv_cv $T7B/hsv_kalman --common-seeds --blind-from-h5 --by-speed \
+  --json $T7B/summary_common_by_speed.json
+PYTHONPATH=. $PY tools/diag/close_bias.py $T7B/handoff $T7B/hsv_cv $T7B/hsv_kalman --json $T7B/close_bias.json
+# Diagnostic arm: its own files (its directory is also called hsv_cv; do not mix it into the lines above).
+PYTHONPATH=. $PY eval/summarize_tracking.py $T7B/hsv_cv ${T7B}_coast2s/hsv_cv --common-seeds --blind-from-h5 --by-speed \
+  --json ${T7B}_coast2s/summary_vs_default_by_speed.json   # row 1 = default 0.30 s coast, row 2 = 2 s
+PYTHONPATH=. $PY tools/diag/close_bias.py ${T7B}_coast2s/hsv_cv --json ${T7B}_coast2s/close_bias.json
+```
+
+Why the diagnostic arm: in Task 0, `hsv_cv` had a valid estimate at 0% of closes (the static fit
+goes invalid 0.30 s after the hand hides the object, `max_coast_s`), which zeroes the arm's
+velocity feed-forward → 23–38 mm arm lag at 0.15–0.20 m/s. `handoff` kept it at 77–92%.
+`track_coast_2s.yaml` only lengthens that coast (CV fit kwarg, no code), so the gap between the two
+`hsv_cv` rows is the feed-forward cut, and the gap to `handoff` is what the wrist adds.
+
+Send back: §4 tables (both summary jsons), `close_bias` tables (columns `ff@close`,
+`valid@close`, `ff win`), the two `*_gpu*.out` files, the two diagnostic files, and §6 for up to 3 bad
+handoff episodes. Stop rules: §5. n = 20 is a scout; claims need n ≥ 80 per cell.
+
 Common environment. This checkpoint is a `label_shift` one, so every eval needs `--claim-timing on`:
 
 ```bash

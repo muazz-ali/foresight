@@ -1,0 +1,5 @@
+# Diagnostic only (T7b, 2026-12-21): static CV fit stays valid for 2 s blind instead of 0.30 s,
+# so hsv_cv keeps the velocity feed-forward through the hand occlusion. Separates "FF cut by the
+# coast limit" from "wrist alignment" in hsv_cv vs handoff. Not a method setting.
+fit:
+  max_coast_s: 2.0

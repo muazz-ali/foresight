@@ -14,6 +14,12 @@ tools/diag/pad_timing.py). Reported per (arm, speed): medians at the first close
 over the last ``--window-s`` before it. 2026-12-21: v=0 showed +10 mm y at close with
 est ≈ 0 and d_k ≈ +16 mm → the policy move, not the estimate (see hand_copy_probe.py).
 
+Feed-forward columns (when the h5 has ``v_ff`` / ``est_valid``): ``ff@close`` = share of closes
+with a non-zero arm velocity feed-forward, ``valid@close`` = share with a valid estimate, ``ff win``
+= mean share of window frames with feed-forward. An invalid estimate (CV fit past ``max_coast_s``)
+zeroes v_ff (interfaces.forecast.object_velocity_ff), so the arm lags v × drive lag (2026-12-21:
+hsv_cv 23–38 mm TCP x at 0.15–0.20 m/s).
+
   PYTHONPATH=. python tools/diag/close_bias.py data/eval/pad_timing/*/hsv_cv data/eval/pad_timing/*/handoff
 """
 
@@ -42,6 +48,7 @@ def episode(h5_path: Path, window_s: float = 0.5) -> dict | None:
     with h5py.File(h5_path, "r") as h:
         g = {k: np.asarray(h[k][:], dtype=np.float64) for k in
              ("object_pos", "est_pos", "anchor", "d_k", "action_pos", "ee_pos", "ee_quat", "gripper", "timestamp")}
+        opt = {k: np.asarray(h[k][:], dtype=np.float64) for k in ("v_ff", "est_valid") if k in h}
         speed = float(h["speed_m_s"][0]) if "speed_m_s" in h else float("nan")
         success = bool(h["success"][0]) if "success" in h else None
     closed = np.flatnonzero(g["gripper"] < 0.5)
@@ -62,7 +69,14 @@ def episode(h5_path: Path, window_s: float = 0.5) -> dict | None:
     t = g["timestamp"]
     rows = np.flatnonzero((t >= t[k] - window_s) & (np.arange(len(t)) <= k) & np.isfinite(g["d_k"][:, 0]))
     kk = rows[-1] if rows.size else k  # last row with a policy move at/before the close
-    return {
+    win = np.flatnonzero((t >= t[k] - window_s) & (np.arange(len(t)) <= k))
+    ff: dict = {}
+    if "v_ff" in opt:
+        on = np.linalg.norm(opt["v_ff"][:, :2], axis=1) > 1e-3
+        ff["ff_on_at_close"], ff["ff_on_window"] = bool(on[k]), float(on[win].mean())
+    if "est_valid" in opt:
+        ff["est_valid_at_close"] = bool(opt["est_valid"][k] > 0.5)
+    return {**ff,
         "file": h5_path.name, "arm": h5_path.parent.name, "speed": round(speed, 3), "success": success,
         "at_close": {n: tcp[n][kk].tolist() for n in TERMS},
         "window": {n: np.nanmedian(tcp[n][rows], 0).tolist() if rows.size else [np.nan] * 3 for n in TERMS},
@@ -72,6 +86,12 @@ def episode(h5_path: Path, window_s: float = 0.5) -> dict | None:
 def summarize(recs: list[dict], where: str) -> dict:
     """Median (x, y, z) mm per term over episodes."""
     return {n: np.round(np.nanmedian([r[where][n] for r in recs], 0), 1).tolist() for n in TERMS}
+
+
+def rate(recs: list[dict], key: str) -> float | None:
+    """Mean of a per-episode flag / share over the episodes that have it (None: not logged)."""
+    x = [float(r[key]) for r in recs if key in r]
+    return round(float(np.mean(x)), 3) if x else None
 
 
 def main(argv: list[str] | None = None) -> dict:
@@ -95,11 +115,16 @@ def main(argv: list[str] | None = None) -> dict:
     out = {"groups": {}, "episodes": recs, "errors": errors}
     print(f"TCP frame, mm (y = closing axis), ee − obj = −(pad_timing rel); median over episodes; "
           f"window = last {a.window_s} s before close")
-    print(f"{'group':18s} {'n':>3s} " + " ".join(f"{n + ' y':>14s}" for n in TERMS))
+    print(f"{'group':18s} {'n':>3s} " + " ".join(f"{n + ' y':>14s}" for n in TERMS)
+          + f" {'ff@close':>9s} {'valid@close':>11s} {'ff win':>7s}")
     for name, rs in sorted(groups.items()):
-        out["groups"][name] = {"n": len(rs), "at_close": summarize(rs, "at_close"), "window": summarize(rs, "window")}
-        w = out["groups"][name]["window"]
-        print(f"{name:18s} {len(rs):3d} " + " ".join(f"{w[n][1]:14.1f}" for n in TERMS))
+        g = out["groups"][name] = {"n": len(rs), "at_close": summarize(rs, "at_close"), "window": summarize(rs, "window"),
+                                   "ff_on_at_close": rate(rs, "ff_on_at_close"), "ff_on_window": rate(rs, "ff_on_window"),
+                                   "est_valid_at_close": rate(rs, "est_valid_at_close")}
+        w = g["window"]
+        cols = [g["ff_on_at_close"], g["est_valid_at_close"], g["ff_on_window"]]
+        print(f"{name:18s} {len(rs):3d} " + " ".join(f"{w[n][1]:14.1f}" for n in TERMS)
+              + " " + " ".join(f"{'-' if c is None else c:>{wd}}" for c, wd in zip(cols, (9, 11, 7))))
     for e in errors:
         print(f"[close_bias] skipped {e}", file=sys.stderr)
     if a.json:
