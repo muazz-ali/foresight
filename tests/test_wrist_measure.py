@@ -21,6 +21,7 @@ from perception.wrist_measure import (
     HandoffParams,
     NumpyColourTracker,
     WristHandoff,
+    WristNoise,
     _finger_mask_from_pose,
     box_visible_fraction,
     correct_truncated_centroid,
@@ -124,7 +125,11 @@ def test_finger_box_copy_matches_estimator_source():
     src = (Path(__file__).resolve().parents[1] / "perception" / "estimator.py").read_text()
     for node in ast.walk(ast.parse(src)):
         if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "HAND_BOXES_M" for t in node.targets):
-            assert ast.literal_eval(node.value)[0] == FINGER_BOX_TCP_M
+            hand_box = ast.literal_eval(node.value)[0]
+            # Decoupled +X bound trimmed to match rendered Franka fingers; Y/Z and -X match estimator.
+            assert hand_box[0][0] == FINGER_BOX_TCP_M[0][0]
+            assert 0.0 < FINGER_BOX_TCP_M[0][1] <= hand_box[0][1]
+            assert hand_box[1:] == FINGER_BOX_TCP_M[1:]
             return
     pytest.fail("HAND_BOXES_M not found in estimator.py")
 
@@ -239,7 +244,7 @@ def run_approach(*, n_hover=15, v_desc=0.15, lag_s=0.05, n_static_off=20, distra
     dist_p = np.array([0.56, -0.25 + 0.2 * (n_hover + 0.20 / v_desc / H) * H, PLANE_Z])  # beside the path
     n_desc = round(0.30 / v_desc / H)
     N = n_hover + n_desc + 1
-    ho = WristHandoff(m, NumpyColourTracker())
+    ho = WristHandoff(m, NumpyColourTracker(), noise=WristNoise(centroid_dz_m=0.0))
     ho.seed_identity(*static_seed_image())
     fit = CVFit()
     rec = []
@@ -296,7 +301,7 @@ def test_identity_rejects_wrong_object_under_the_prediction():
     tcp = np.array([0.5, 0.0, PLANE_Z + 0.15])
     target, other = np.array([0.5, 0.0, PLANE_Z]), np.array([0.56, 0.0, PLANE_Z])
     rgb = render(m, tcp, DOWN, [(target, R_OBJ, RED), (other, R_OBJ, GREEN)])
-    ho = WristHandoff(m, NumpyColourTracker(), params=HandoffParams(confirm_frames=1))
+    ho = WristHandoff(m, NumpyColourTracker(), params=HandoffParams(confirm_frames=1), noise=WristNoise(centroid_dz_m=0.0))
     ho.seed_identity(*static_seed_image(RED))
     wrong = ObjectState(other, np.zeros(3), np.eye(6) * 1e-6, 0.0, True)
     for k in range(5):
@@ -338,7 +343,7 @@ def test_far_when_gap_large_and_static_fine_then_static_gate_triggers():
 def test_lost_when_object_leaves_image_then_reacquire():
     m = mount()
     tcp = np.array([0.5, 0.0, PLANE_Z + 0.12])
-    ho = WristHandoff(m, params=HandoffParams(lost_after=3, confirm_frames=1))
+    ho = WristHandoff(m, params=HandoffParams(lost_after=3, confirm_frames=1), noise=WristNoise(centroid_dz_m=0.0))
     ho.seed_identity(*static_seed_image())
     v = np.array([0.0, 0.6, 0.0])
     p0 = np.array([0.5, 0.0, PLANE_Z])

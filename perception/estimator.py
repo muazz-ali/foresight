@@ -58,8 +58,8 @@ def box_centre_z(camera: PinholeCamera, box_px: np.ndarray, table_z: float) -> f
     boxes, frame 0): bias -0.18 cm, |e| median 0.12 / max 0.68 cm (half_w px × range / fx
     rule: +0.61 cm bias, max 1.99 cm). Raises ValueError if the ray misses the table.
     """
-    u, v, _hw, hh = (float(x) for x in np.asarray(box_px, dtype=np.float64).reshape(4))
-    lo, hi = 0.002, 0.15
+    u, v, hw, hh = (float(x) for x in np.asarray(box_px, dtype=np.float64).reshape(4))
+    lo, hi = 0.005, 0.055  # clamp tabletop object half-height to [5, 55] mm (prevents +97 mm outliers)
     for _ in range(30):  # projected half-height grows with h along the ray: bisection
         h = 0.5 * (lo + hi)
         c = np.r_[camera.lift((u, v), float(table_z) + h), float(table_z) + h]

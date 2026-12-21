@@ -52,7 +52,7 @@ from perception.cv_fit import Measurement, lift_plane, measurement_cov, pixel_ja
 # (+z flange → fingertips, fingers open along y). Copied, not imported, because
 # estimator.py imports cv2 at module load; ``tests/test_wrist_measure.py`` parses
 # estimator.py and fails if the two drift apart.
-FINGER_BOX_TCP_M = ((-0.035, 0.035), (-0.055, 0.055), (-0.055, 0.005))
+FINGER_BOX_TCP_M = ((-0.035, 0.020), (-0.055, 0.055), (-0.055, 0.005))
 # Full pad-to-pad gap when open: 2 × robot.gripper_open (0.04, sim/cfg/collect.yaml).
 OPEN_GAP_M = 0.08
 
@@ -157,13 +157,13 @@ class WristNoise:
       z_sigma      (m) error of ``plane_z`` (static ``box_centre_z`` / depth latch vs truth).
     """
 
-    pix_sigma: float = 1.5
+    pix_sigma: float = 5.5
     pose_sigma: float = 0.002
     calib_sigma: float = 0.001
     t_sigma: float = 0.002
-    z_sigma: float = 0.003
+    z_sigma: float = 0.006
     uv_bias_px: tuple[float, float] = (0.0, 0.0)
-    centroid_dz_m: float = 0.0
+    centroid_dz_m: float = 0.0055
 
     def lift_corrections(self) -> tuple[np.ndarray, float]:
         """``(uv_bias_px, dz_m)`` actually applied before lifting: the uv bias when it is
@@ -418,7 +418,7 @@ def disk_visible_fraction(uv, r_px: float, mask: np.ndarray | None, shape: tuple
 
 
 def correct_truncated_centroid(
-    uv_obs, r_px: float, mask: np.ndarray | None, shape: tuple[int, int], iters: int = 6
+    uv_obs, r_px: float, mask: np.ndarray | None, shape: tuple[int, int], iters: int = 6, max_shift_px: float = 6.0
 ) -> np.ndarray:
     """Centre of a disk whose VISIBLE part (in image, not masked) has centroid ``uv_obs``.
 
@@ -440,6 +440,10 @@ def correct_truncated_centroid(
         c = c + step
         if np.hypot(*step) < 0.02:
             break
+    delta = c - obs
+    shift = float(np.hypot(delta[0], delta[1]))
+    if shift > max_shift_px and shift > 0.0:
+        c = obs + delta * (max_shift_px / shift)
     return c
 
 
@@ -704,7 +708,7 @@ class HandoffParams:
     acquire_on_static_loss: bool = True  # ...or no static measurement this frame
     lost_after: int = 5  # TRACK → LOST after this many consecutive misses
     lost_margin_px: float = 0.0  # TRACK → LOST at once when the prediction leaves the image
-    min_visible: float = 0.3  # no measurement below this visible fraction
+    min_visible: float = 0.70  # no measurement below this visible fraction
     init_min_visible: float = 0.5  # template init needs this much of the predicted box visible
     id_thresh: float = 0.5  # Bhattacharyya: init
     id_track_thresh: float = 0.4  # Bhattacharyya: every TRACK frame
@@ -835,7 +839,7 @@ class WristHandoff:
         shape = (self.mount.height, self.mount.width)
         uv = np.asarray(uv_obs, np.float64)
         if self.p.truncation_correct:
-            uv = correct_truncated_centroid(uv, r_px, mask, shape)
+            uv = correct_truncated_centroid(uv, r_px, None, shape, max_shift_px=6.0)
         vis = box_visible_fraction([uv[0], uv[1], r_px, r_px], mask, image_shape=shape)
         if not (vis >= self.p.min_visible):
             return None, uv, vis, "occluded"

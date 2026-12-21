@@ -714,8 +714,10 @@ from control.track_runtime import FREEZE_CODES, PHASE_CODES, VERDICT_CODES, cv_p
 
 def _ho(**kw) -> TrackConfig:
     """Sequential handoff config; XY-only verdict unless the test gives a depth margin."""
+    from perception.wrist_measure import WristNoise
+
     return TrackConfig(**{"mode": "handoff", "wrist": True, "wrist_tracker": "numpy", "verdict_top_margin_m": None,
-                          **kw})
+                          "wrist_noise": WristNoise(centroid_dz_m=0.0), **kw})
 
 
 def _freeze_k(rec) -> int:

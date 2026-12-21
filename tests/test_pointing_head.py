@@ -99,7 +99,7 @@ def test_snap_to_blob():
 
     img = np.full((360, 480, 3), 120, np.uint8)
     img[190:211, 190:211] = (220, 30, 30)  # 21 px red square centred at (200, 200)
-    out = snap_to_blob(img, [235.0, 210.0, 10.0, 10.0])
+    out = snap_to_blob(img, [220.0, 208.0, 10.0, 10.0])
     assert np.allclose(out, [200, 200, 10, 10], atol=0.6)
     far = [300.0, 300.0, 10.0, 10.0]  # nothing within the radius: unchanged
     assert np.allclose(snap_to_blob(img, far), far)

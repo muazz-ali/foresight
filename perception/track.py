@@ -50,7 +50,7 @@ SHADOW_V_BINS = 2
 # A darker pale egg looks like its own shadow on a brown table (A5 egg +17 mm).
 SHADOW_MIN_S_BIN = 4
 MAX_AREA_GROWTH = 3.0  # × first-frame area
-SIZE_OK = (0.3, 6.0)  # start blob area must be this many × the expected disk area
+SIZE_OK = (0.15, 6.0)  # start blob area must be this many × the expected disk area
 
 
 class BlobTracker:
@@ -102,6 +102,10 @@ class BlobTracker:
             src = L[:, s0:, k:]
             ok = (src >= OBJ_SHARE) & (R[:, s0:, :-k] <= 0.0)
             out[:, s0:, :-k] = np.where(ok, np.maximum(out[:, s0:, :-k], src), out[:, s0:, :-k])
+        # Specular highlight (+1 V bin, -1 S bin) only where rest == 0.
+        src_sp = L[:, 1:, :-1]
+        ok_sp = (src_sp >= OBJ_SHARE) & (R[:, :-1, 1:] <= 0.0)
+        out[:, :-1, 1:] = np.where(ok_sp, np.maximum(out[:, :-1, 1:], src_sp), out[:, :-1, 1:])
         self._lut = out.reshape(-1)
 
     def _mask(self, rgb: np.ndarray, mode: str) -> np.ndarray:

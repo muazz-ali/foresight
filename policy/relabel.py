@@ -105,18 +105,34 @@ class HoldLatch:
             self.close_t0 = float(t)
         self.last_closed_t = float(t)
 
-    def update(self, t: float, p_obj: np.ndarray | None, v_obj: np.ndarray | None, tcp: np.ndarray) -> bool:
+    def update(
+        self,
+        t: float,
+        p_obj: np.ndarray | None,
+        v_obj: np.ndarray | None,
+        tcp: np.ndarray,
+        finger_gap_m: float | None = None,
+    ) -> bool:
         """``p_obj``/``v_obj`` = tracked object at ``t`` (None = no estimate: no event). Returns held."""
-        if self.held or self.close_t0 is None or p_obj is None:
+        if self.held or self.close_t0 is None:
             return self.held
-        p = np.asarray(p_obj, dtype=np.float64).reshape(3)
         if self.anchor is None:
+            if p_obj is None:
+                return self.held
+            p = np.asarray(p_obj, dtype=np.float64).reshape(3)
             self.anchor = p.copy()
             v = np.zeros(3) if v_obj is None else np.asarray(v_obj, dtype=np.float64).reshape(3)
             self.v_latch = v[:2].copy()
             self.t_latch = float(t)
         closed_long = self.last_closed_t - self.close_t0 >= self.close_time_s - 1e-9
-        if closed_long and float(np.linalg.norm(p - np.asarray(tcp, dtype=np.float64).reshape(3))) <= self.max_dist_m:
+        tcp_arr = np.asarray(tcp, dtype=np.float64).reshape(3)
+        dist_ok = float(np.linalg.norm(self.anchor - tcp_arr)) <= self.max_dist_m
+        gap_ok = (
+            True
+            if (finger_gap_m is None or not np.isfinite(float(finger_gap_m)))
+            else (0.010 < float(finger_gap_m) < 0.075)
+        )
+        if closed_long and dist_ok and gap_ok:
             self.t_hold = float(t)
         return self.held
 

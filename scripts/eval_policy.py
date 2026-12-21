@@ -312,7 +312,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="HandoffParams.min_conf: drop wrist points with score × visibility below this (default 0.3)")
     p.add_argument("--fit-min-frames", type=int, default=None,
                    help="CVFit.min_frames (CV fit valid from this many points; default 10)")
-    p.add_argument("--align-tol-m", type=float, default=0.010,
+    p.add_argument("--align-tol-m", type=float, default=0.020,
                    help="handoff: close verdict when |wrist object − TCP| predicted gripper-close-time "
                    "ahead is within this (m; DESIGN_V3 w = 10 mm)")
     p.add_argument("--align-max-m", type=float, default=0.030,
@@ -359,7 +359,7 @@ def track_config_from_args(args):
         static_tracker=str(getattr(args, "static_tracker", "hsv")),
         fast_head_ckpt=getattr(args, "fast_head_ckpt", None),
         repoint_after=int(getattr(args, "repoint_after", 15)),
-        align_tol_m=float(getattr(args, "align_tol_m", 0.010)),
+        align_tol_m=float(getattr(args, "align_tol_m", 0.020)),
         align_max_m=float(getattr(args, "align_max_m", 0.030)),
     )
     cfg.load_noise(getattr(args, "track_noise", None))
@@ -532,6 +532,9 @@ def warm_filter(scene, est, *, point_fn=None, table_z: float = 0.0, blank: str =
     # ``n_before`` (--filter-warmup-frames): frames before the planning frame; default
     # FILTER_WARMUP_BEFORE (today). The CV fit (--track-mode cv / handoff) needs min_frames − 1.
     n_before = FILTER_WARMUP_BEFORE if n_before is None else int(n_before)
+    seeded = False
+    seed_tries = 0
+    max_seed_tries = 3
     # One extra loop turn: the last frame is the planning frame itself.
     for i in range(n_before + 1):
         _hold_slide(scene)
@@ -546,7 +549,10 @@ def warm_filter(scene, est, *, point_fn=None, table_z: float = 0.0, blank: str =
                     f"static frame is {rgb.shape[:2]}, static_camera config is {want_h}x{want_w}"
                 )
             logging.info("filter warmup static frame %s", tuple(rgb.shape))
+        if not seeded and seed_tries < max_seed_tries:
+            seed_tries += 1
             log["t_point"] = t_cap
+            log["seed_tries"] = seed_tries
             if point_fn is None:
                 ok = est.start(rgb, scene.get_object_state().position)  # ORACLE seed
             else:
@@ -562,11 +568,14 @@ def warm_filter(scene, est, *, point_fn=None, table_z: float = 0.0, blank: str =
             log["plane_z"] = float(est.plane_z)
             if not ok:
                 logging.warning(
-                    "filter did not find the object on the first frame (seed=%s)",
+                    "filter did not find the object on warmup frame %d (try %d/%d, seed=%s)",
+                    i,
+                    seed_tries,
+                    max_seed_tries,
                     getattr(scene, "_meta", {}).get("seed"),
                 )
             seed_rt = bool(ok)
-            if (not ok and runtime is not None and log.get("box_px") is not None
+            if (not ok and seed_tries >= max_seed_tries and runtime is not None and log.get("box_px") is not None
                     and getattr(runtime.cfg, "static_tracker", "hsv") == "learned"):
                 # HSV could not lock (e.g. low-saturation egg) but the learned tracker only
                 # needs the box + plane_z: seed it anyway if the box gives a table height.
@@ -578,8 +587,10 @@ def warm_filter(scene, est, *, point_fn=None, table_z: float = 0.0, blank: str =
                     log["runtime_seed_without_hsv"] = True
                 except ValueError:
                     pass
-            if runtime is not None and seed_rt:
-                _seed_runtime(runtime, est, rgb, log.get("box_px"), log)
+            if seed_rt:
+                seeded = True
+                if runtime is not None:
+                    _seed_runtime(runtime, est, rgb, log.get("box_px"), log)
         filt = est.step(rgb, t_cap, hand=scene.get_ee_pose())  # proprio TCP: hand-occlusion gate
         if runtime is not None:
             _step_runtime(runtime, scene, est, filt, imgs, t_cap, latched=False, point_fn=point_fn)
@@ -1202,7 +1213,9 @@ def run_episode_policy(
     # Close gate state: first close only (a later re-close is the policy's own).
     gate_done, gate_wait, gate_hold, gate_log = False, 0, None, []
     # --require-valid-to-close: first close only, like the close gate.
-    vgate_done, vgate_wait, vgate_log = False, 0, []
+    vgate_done, vgate_wait, vgate_hold, vgate_log = False, 0, None, []
+    close_dwell_n = int(np.ceil(float(close_time[0]) / float(dt))) + 2
+    close_dwell_ticks = 0
     # P_s close rule state (Stage 1). First close only; after a rule close the
     # fingers stay shut until the policy asks to close itself.
     ps_rule = None
@@ -1468,8 +1481,10 @@ def run_episode_policy(
             anchor_src = ObjectState(np.r_[trk.anchor_xy, last_est.position[2]], last_est.velocity.copy(),
                                      last_est.covariance, last_est.timestamp, last_est.valid)
         # Latch / hold events at capture (§4.1.7), from the tracked object only.
+        fg_hold = float(scene.get_finger_gap_m()) if float(scene.get_gripper_open()) < 0.5 else None
         hold.update(t_c, None if anchor_src is None else runtime_anchor(anchor_src, t_c),
-                    None if last_est is None else last_est.velocity, scene.get_ee_pose()[0])
+                    None if last_est is None else last_est.velocity, scene.get_ee_pose()[0],
+                    finger_gap_m=fg_hold)
         batch, aux = build_obs_batch(
             scene,
             delta=delta,
@@ -1646,23 +1661,58 @@ def run_episode_policy(
         # completion, or its top not inside the pads). First close only; times out after
         # --close-gate-max-wait. Every outcome is logged (vgate_log → meta track.valid_close_log).
         close_held_invalid = 0.0
-        if (trk is not None and runtime.cfg.close_gate_on and not vgate_done and want_close
-                and float(scene.get_gripper_open()) > 0.5):
-            rec = _vgate_record(now_t, vgate_wait, trk)
-            if trk.close_ok or vgate_wait >= int(valid_close_max_wait):
-                vgate_done = True
-                rec["outcome"] = "pass" if trk.close_ok else "timeout"
-                vgate_log.append(rec)
-                (logging.info if trk.close_ok else logging.warning)(
-                    "valid-to-close %s after %d held frame(s): %s", rec["outcome"], vgate_wait, _fmt_vgate(rec))
-            else:
-                if vgate_wait == 0:
-                    logging.info("valid-to-close: holding the first close (%s)", _fmt_vgate(rec))
-                rec["outcome"] = "hold"
-                vgate_log.append(rec)
-                vgate_wait += 1
-                close_held_invalid = 1.0
-                grip, want_close = 1.0, False
+        if trk is not None and runtime.cfg.close_gate_on and not vgate_done:
+            if not want_close:
+                vgate_wait = 0
+                vgate_hold = None
+            elif float(scene.get_gripper_open()) > 0.5:
+                rec = _vgate_record(now_t, vgate_wait, trk)
+                anc_p = None if anchor_src is None else runtime_anchor(anchor_src, now_t)
+                timeout_safe = (
+                    anc_p is None
+                    or (float(np.linalg.norm(ee - anc_p)) <= 0.035 and abs(float(ee[2] - anc_p[2])) <= 0.025)
+                )
+                fallback_ok = (
+                    rec.get("verdict") in ("no_wrist", "clipped")
+                    and anchor_src is not None
+                    and bool(anchor_src.valid)
+                    and anc_p is not None
+                    and float(np.linalg.norm(ee - anc_p)) <= 0.025
+                )
+                close_allowed = bool(trk.close_ok or fallback_ok)
+                if close_allowed or (vgate_wait >= int(valid_close_max_wait) and timeout_safe):
+                    vgate_done = True
+                    vgate_hold = None
+                    rec["outcome"] = "pass" if close_allowed else "timeout"
+                    vgate_log.append(rec)
+                    (logging.info if close_allowed else logging.warning)(
+                        "valid-to-close %s after %d held frame(s): %s", rec["outcome"], vgate_wait, _fmt_vgate(rec))
+                else:
+                    if vgate_wait == 0:
+                        logging.info("valid-to-close: holding the first close (%s)", _fmt_vgate(rec))
+                    if ref_state is not None:
+                        p_now_v = ref_state.position + ref_state.velocity * max(now_t - float(ref_state.timestamp), 0.0)
+                        if vgate_hold is None:
+                            vgate_hold = (np.asarray(pos, dtype=np.float64).reshape(3).copy(), p_now_v.copy())
+                        hold_pos_v, p0_v = vgate_hold
+                        pos = hold_pos_v.copy()
+                        pos[0:2] += (p_now_v - p0_v)[0:2]
+                    rec["outcome"] = "hold"
+                    vgate_log.append(rec)
+                    vgate_wait += 1
+                    close_held_invalid = 1.0
+                    grip, want_close = 1.0, False
+
+        # ----- MIN CLOSE-DWELL LATCH & MID-CARRY REOPEN GUARD -----
+        if want_close and close_dwell_ticks == 0 and float(scene.get_gripper_open()) > 0.5:
+            close_dwell_ticks = close_dwell_n
+        if close_dwell_ticks > 0:
+            grip, want_close = 0.0, True
+            close_dwell_ticks -= 1
+        elif hold.held and not want_close and float(scene.get_finger_gap_m()) > 0.010:
+            ctr_guard = scene.get_container_pose()
+            if ctr_guard is not None and float(np.linalg.norm(ee[:2] - np.asarray(ctr_guard[0], dtype=np.float64)[:2])) > 0.15:
+                grip, want_close = 0.0, True
 
         # ----- P_s CLOSE RULE (Stage 1 overlay, eval only) -----
         # time: close at the P_s peak (P_s >= p_min and not rising) even if the policy

@@ -97,7 +97,7 @@ def to_px(box01: torch.Tensor) -> torch.Tensor:
     return box01 * box01.new_tensor(_SCALE[: box01.shape[-1]])
 
 
-SNAP_PX = 45.0  # ≈ one token cell (60×45 px); chosen on val houses (35: 83.1 %, 45: 84.9 %, 60: 84.8 % seed hits)
+SNAP_PX = 25.0  # tightened from 45 px to avoid snapping uncertain predictions onto distractors
 
 
 def seed_args(box_px) -> tuple[np.ndarray, float, np.ndarray]:
@@ -110,18 +110,53 @@ def seed_args(box_px) -> tuple[np.ndarray, float, np.ndarray]:
 
 
 def snap_to_blob(rgb: np.ndarray, box_px, radius: float = SNAP_PX) -> np.ndarray:
-    """Move the predicted centre to the nearest object-sized saturated blob within ``radius``
-    (else keep it). The 8×8 token grid lands ~11 px off (median, unseen houses) while boxes are
-    ~16×22 px, so a raw seed misses the box half the time; this raised val tracker-seed hits
-    72.5 % → 84.9 %. Same colour mask + size rule as BlobTracker.start."""
+    """Move the predicted centre to the nearest object-sized blob within ``radius`` (else keep it).
+
+    Tries the saturated colour mask first; if none matches (e.g. saturated wood table merging
+    all pixels or pale egg on white table), falls back to local Lab foreground-vs-table contrast.
+    """
+    import cv2
+
     from perception.track import SIZE_OK, BlobTracker
 
     box = np.asarray(box_px, dtype=np.float64).copy()
     uv, r, seg = seed_args(box)
     disk = np.pi * r * r + 2 * r * float(np.linalg.norm(seg[1] - seg[0]))
-    hit = BlobTracker()._nearest(rgb, "colour", uv, gate_px=radius, area_range=(SIZE_OK[0] * disk, SIZE_OK[1] * disk))
+    area_lo = max(SIZE_OK[0] * disk, 40.0)
+    area_hi = SIZE_OK[1] * disk
+    hit = BlobTracker()._nearest(rgb, "colour", uv, gate_px=radius, area_range=(area_lo, area_hi))
     if hit is not None:
         box[:2] = hit[0]
+        return box
+    # Fallback: local foreground-vs-table contrast in Lab space around uv.
+    h, w = rgb.shape[:2]
+    pad = int(np.ceil(radius + 30.0))
+    x0, x1 = max(0, int(uv[0]) - pad), min(w, int(uv[0]) + pad + 1)
+    y0, y1 = max(0, int(uv[1]) - pad), min(h, int(uv[1]) + pad + 1)
+    if x1 - x0 < 10 or y1 - y0 < 10:
+        return box
+    patch = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
+    lab = cv2.cvtColor(patch, cv2.COLOR_RGB2LAB).astype(np.float32)
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    dist_c = np.hypot(xx - uv[0], yy - uv[1])
+    ring = (dist_c >= max(1.8 * r, 15.0)) & (dist_c <= radius + 25.0)
+    if ring.sum() < 20:
+        return box
+    bg_med = np.median(lab[ring], axis=0)
+    de = np.linalg.norm(lab - bg_med, axis=-1)
+    fg = ((de > 16.0) & (dist_c <= radius + r)).astype(np.uint8)
+    k3 = np.ones((3, 3), np.uint8)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, k3)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, k3)
+    n, _, stats, cents = cv2.connectedComponentsWithStats(fg)
+    if n > 1:
+        areas = stats[1:, cv2.CC_STAT_AREA].astype(np.float64)
+        c_global = cents[1:] + np.array([x0, y0], dtype=np.float64)
+        dists = np.linalg.norm(c_global - uv, axis=1)
+        ok = (areas >= area_lo) & (areas <= area_hi) & (dists < radius)
+        if ok.any():
+            j = int(np.argmin(np.where(ok, dists, np.inf)))
+            box[:2] = c_global[j]
     return box
 
 
