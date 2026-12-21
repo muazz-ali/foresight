@@ -130,7 +130,7 @@ def test_tracker_seed_outcomes(tmp_path):
     far = np.array([[100.0, 100, 10, 10], [320.0, 220, 10, 10]])  # plain grey: nothing to lock on
     out = tracker_seed(far, rows, [0, 1])
     assert out["no_lock_pct"] == 50.0 and out["hit_pct"] == 50.0
-    # 40 px off: beyond both the tracker gate (25 px) and tightened SNAP_PX (25 px) to avoid distractor snaps.
+    # 40 px off: beyond the tracker gate (25 px) raw, inside the snap radius (45 px).
     off = np.array([[240.0, 200, 10, 10]])
     assert tracker_seed(off, rows, [0])["hit_pct"] == 0.0
-    assert tracker_seed(off, rows, [0], snap=True)["hit_pct"] == 0.0
+    assert tracker_seed(off, rows, [0], snap=True)["hit_pct"] == 100.0

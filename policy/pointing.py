@@ -97,7 +97,7 @@ def to_px(box01: torch.Tensor) -> torch.Tensor:
     return box01 * box01.new_tensor(_SCALE[: box01.shape[-1]])
 
 
-SNAP_PX = 25.0  # tightened from 45 px to avoid snapping uncertain predictions onto distractors
+SNAP_PX = 45.0  # ≈ one token cell (60×45 px); chosen on val houses (35: 83.1 %, 45: 84.9 %, 60: 84.8 % seed hits)
 
 
 def seed_args(box_px) -> tuple[np.ndarray, float, np.ndarray]:

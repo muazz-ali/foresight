@@ -708,7 +708,7 @@ class HandoffParams:
     acquire_on_static_loss: bool = True  # ...or no static measurement this frame
     lost_after: int = 5  # TRACK → LOST after this many consecutive misses
     lost_margin_px: float = 0.0  # TRACK → LOST at once when the prediction leaves the image
-    min_visible: float = 0.70  # no measurement below this visible fraction
+    min_visible: float = 0.3  # no measurement below this visible fraction
     init_min_visible: float = 0.5  # template init needs this much of the predicted box visible
     id_thresh: float = 0.5  # Bhattacharyya: init
     id_track_thresh: float = 0.4  # Bhattacharyya: every TRACK frame

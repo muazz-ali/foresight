@@ -1663,21 +1663,16 @@ def run_episode_policy(
         close_held_invalid = 0.0
         if trk is not None and runtime.cfg.close_gate_on and not vgate_done:
             if not want_close:
-                vgate_wait = 0
                 vgate_hold = None
             elif float(scene.get_gripper_open()) > 0.5:
                 rec = _vgate_record(now_t, vgate_wait, trk)
                 anc_p = None if anchor_src is None else runtime_anchor(anchor_src, now_t)
-                timeout_safe = (
-                    anc_p is None
-                    or (float(np.linalg.norm(ee - anc_p)) <= 0.035 and abs(float(ee[2] - anc_p[2])) <= 0.025)
-                )
+                anc_ok = anc_p is not None and bool(np.all(np.isfinite(anc_p)))
+                timeout_safe = (not anc_ok) or (float(np.linalg.norm(ee - anc_p)) <= 0.060)
                 fallback_ok = (
                     rec.get("verdict") in ("no_wrist", "clipped")
-                    and anchor_src is not None
-                    and bool(anchor_src.valid)
-                    and anc_p is not None
-                    and float(np.linalg.norm(ee - anc_p)) <= 0.025
+                    and anc_ok
+                    and float(np.linalg.norm(ee - anc_p)) <= 0.030
                 )
                 close_allowed = bool(trk.close_ok or fallback_ok)
                 if close_allowed or (vgate_wait >= int(valid_close_max_wait) and timeout_safe):

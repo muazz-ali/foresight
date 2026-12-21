@@ -126,7 +126,20 @@ class HoldLatch:
             self.t_latch = float(t)
         closed_long = self.last_closed_t - self.close_t0 >= self.close_time_s - 1e-9
         tcp_arr = np.asarray(tcp, dtype=np.float64).reshape(3)
-        dist_ok = float(np.linalg.norm(self.anchor - tcp_arr)) <= self.max_dist_m
+        dt_l = max(float(t) - float(self.t_latch), 0.0) if self.t_latch is not None else 0.0
+        seg_vec = np.r_[self.v_latch, 0.0] * dt_l if self.v_latch is not None else np.zeros(3)
+        seg_len2 = float(np.dot(seg_vec, seg_vec))
+        if seg_len2 > 1e-12:
+            alpha = float(np.clip(np.dot(tcp_arr - self.anchor, seg_vec) / seg_len2, 0.0, 1.0))
+            closest = self.anchor + alpha * seg_vec
+        else:
+            closest = self.anchor
+        d_min = float(np.linalg.norm(closest - tcp_arr))
+        if p_obj is not None:
+            d_live = float(np.linalg.norm(np.asarray(p_obj, dtype=np.float64).reshape(3) - tcp_arr))
+            if d_live < d_min:
+                d_min = d_live
+        dist_ok = d_min <= self.max_dist_m
         gap_ok = (
             True
             if (finger_gap_m is None or not np.isfinite(float(finger_gap_m)))
