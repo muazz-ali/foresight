@@ -1526,9 +1526,16 @@ def run_episode_policy(
                     batch_used["observation.state"] = st
             # Seeded flow-matching noise (else LeRobot draws torch.normal unseeded).
             noise = torch.randn(noise_shape, generator=noise_gen, device=device)
+            from policy.transforms import hand_to_model
+
+            # Model input only (ee_plan below keeps the real hand): hand XY zeroed when trained so;
+            # "free" = not latched at this plan's capture (train: capture before L).
+            model_batch = {**batch_used, "observation.state": hand_to_model(
+                batch_used["observation.state"], frames.get("hand_xy_input", True),
+                free=aux_used.get("hold_anchor") is None)}
             t_pol0 = time.perf_counter()
             with torch.inference_mode():
-                chunk = policy.predict_action_chunk(batch_used, noise=noise)
+                chunk = policy.predict_action_chunk(model_batch, noise=noise)
             time_policy_ms = (time.perf_counter() - t_pol0) * 1e3
             # Buffer on: keep the whole chunk, so slots past the latency are still there
             # to run until the next replan (else L >= n_exec·dt leaves nothing due).

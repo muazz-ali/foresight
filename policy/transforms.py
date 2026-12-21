@@ -71,6 +71,13 @@ class AugConfig:
     # Noise (m) on the hand XYZ the model reads. Rel cond / delta action use the
     # clean hand, so this only stops "copy my hand + offset" shortcuts.
     ee_noise_std: float = _AUG_YAML["ee_noise_std"]
+    # Hand X, Y the model reads (``hand_to_model``): True/"all", False/"none" (zeroed), "grasped"
+    # (zeroed while the gripper is open), "free" (zeroed while the object is free = before the
+    # latch L). With label_shift the rolled proprio is the expert's previous command, so
+    # hand − p̂ ≈ d_0 (corr 1.00): the model learns to repeat its own hand, and in closed loop an
+    # offset decays slowly (2026-12-21: +15 mm closing-axis bias at close). "none" / "grasped" also
+    # starve carry / place (+10 mm offline), where the hand position is needed.
+    hand_xy_input: bool | str = True
     # Claim labels (§4.1; off = old behaviour). When on:
     #   * Δ is drawn ONCE per sample as whole ticks s and the SAME s builds the
     #     cond, Δ_est, the roll-forward proprio and the labels;
@@ -110,6 +117,31 @@ def cond_to_model(cond_abs: np.ndarray, ee_xyz: np.ndarray, cond_frame: str) -> 
     elif cond_frame != "abs":
         raise ValueError(f"cond_frame must be abs|rel, got {cond_frame!r}")
     return out
+
+
+def hand_to_model(state: torch.Tensor, hand_xy_input: bool | str, free=None) -> torch.Tensor:
+    """State the model reads: hand X, Y (``state[..., 0:2]``) zeroed as the checkpoint was trained
+    (``hand_xy_input`` in FRAMES_FILE; see AugConfig). "grasped": zeroed where the gripper slot
+    (``state[..., 7]``, commanded open = 1) says open. "free": zeroed where ``free`` (bool, or one per
+    leading index of ``state``) is True: train = capture before L, runtime = HoldLatch not latched.
+    Train and eval share this."""
+    mode = {True: "all", False: "none"}.get(hand_xy_input, hand_xy_input)
+    if mode == "all":
+        return state
+    if mode == "none":
+        hide = torch.ones_like(state[..., 0:1], dtype=torch.bool)
+    elif mode == "grasped":
+        hide = state[..., 7:8] >= 0.5
+    elif mode == "free":
+        if free is None:
+            raise ValueError("hand_xy_input='free' needs the object-free flag")
+        hide = torch.as_tensor(free, dtype=torch.bool, device=state.device)
+        hide = hide.reshape(hide.shape + (1,) * (state.ndim - hide.ndim))
+    else:
+        raise ValueError(f"hand_xy_input must be all|none|grasped|free, got {hand_xy_input!r}")
+    state = state.clone()
+    state[..., 0:2] = torch.where(hide, torch.zeros_like(state[..., 0:2]), state[..., 0:2])
+    return state
 
 
 def action_from_model(
@@ -262,6 +294,7 @@ class PolicyDataset(Dataset):
             state_last, state_seq = state, None
 
         shift = 0
+        free = None  # object free at capture (before the latch L); label_shift only
         if aug.label_shift:
             missing = [k for k in AUX_KEYS[1:] if k not in item]
             if missing:
@@ -276,6 +309,7 @@ class PolicyDataset(Dataset):
             ftl = float(_last_np(item["observation.frames_to_latch"]).reshape(-1)[0])
             fth = float(_last_np(item["observation.frames_to_hold"]).reshape(-1)[0])
             cond = cond_for_sample(p, v, hold, v_latch, ftl, fth, shift, aug.dt)
+            free = ftl > 0  # the same rule cond_for_sample uses
             if self.apply_aug:
                 cond[0:3] += rng.normal(0.0, aug.pos_noise_std, size=3)
                 if fth > 0:  # after H the runtime v̂ is exactly 0
@@ -353,6 +387,9 @@ class PolicyDataset(Dataset):
             else:
                 state_last = state_last.clone()
                 state_last[0:3] += shake
+        state_last = hand_to_model(state_last, aug.hand_xy_input, free)
+        if state_seq is not None:
+            state_seq = hand_to_model(state_seq, aug.hand_xy_input, free)
         # Glue: [8 robot | 5 object | Δ_est] -> 14. Order matters; infer must match.
         tail = torch.as_tensor(np.append(cond, delta), dtype=torch.float32).reshape(STATE_DIM - PROPRIO_DIM)
         if state_seq is not None:

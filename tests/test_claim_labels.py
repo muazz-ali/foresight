@@ -322,3 +322,66 @@ def test_velocity_ff_is_object_xy_until_held():
     np.testing.assert_allclose(object_velocity_ff(None, holding=False), 0.0)
     bad = ObjectState(P, V, np.zeros(6), 1.0, False)
     np.testing.assert_allclose(object_velocity_ff(bad, holding=False), 0.0)
+
+
+def test_hand_xy_input_off_zeroes_only_hand_xy():
+    """--no-hand-xy-input: the model reads hand X, Y = 0 (no 'repeat my last command' shortcut);
+    hand Z, quat, gripper, cond, Δ_est and the labels are unchanged for the same draw."""
+    from policy.transforms import hand_to_model
+
+    on, off = _ds(), _ds()
+    off.aug.hand_xy_input = False
+    for seed in range(10):
+        on.aug.seed = off.aug.seed = seed
+        a, b = on[0], off[0]
+        sa, sb = a["observation.state"].reshape(-1), b["observation.state"].reshape(-1)
+        assert torch.all(sb[0:2] == 0) and torch.all(sa[0:2] != 0)
+        torch.testing.assert_close(sb[2:], sa[2:])
+        torch.testing.assert_close(b["action"], a["action"])
+        torch.testing.assert_close(hand_to_model(a["observation.state"], False), b["observation.state"])
+    x = torch.ones(2, 3, STATE_DIM)
+    assert hand_to_model(x, True) is x  # default: untouched (old checkpoints)
+    y = hand_to_model(x, False)
+    assert torch.all(y[..., 0:2] == 0) and torch.all(y[..., 2:] == 1) and torch.all(x == 1)
+
+
+def test_hand_xy_input_grasped_zeroes_only_while_open():
+    """"grasped": hand X, Y zeroed where the gripper slot says open (1), kept where closed (0)."""
+    from policy.transforms import hand_to_model
+
+    x = torch.ones(4, STATE_DIM)
+    x[:, 7] = torch.tensor([1.0, 0.0, 1.0, 0.0])
+    y = hand_to_model(x, "grasped")
+    assert torch.all(y[[0, 2], 0:2] == 0) and torch.all(y[[1, 3], 0:2] == 1)
+    torch.testing.assert_close(y[:, 2:], x[:, 2:])
+    assert torch.all(x == x.clone()) and x[0, 0] == 1  # input untouched
+    torch.testing.assert_close(hand_to_model(x, "none"), hand_to_model(x, False))
+    assert hand_to_model(x, "all") is x
+    with pytest.raises(ValueError):
+        hand_to_model(x, "sometimes")
+
+
+def test_hand_xy_input_free_zeroes_only_before_the_latch():
+    """"free": hand X, Y zeroed while the object is free at capture (frames_to_latch > 0, the cond
+    rule), kept once latched/held (carry, place); the rest of the state and the labels unchanged."""
+    from policy.transforms import hand_to_model
+
+    for ftl, hidden in ((HOLD_NEVER, True), (5.0, True), (0.0, False), (-3.0, False)):
+        on, fr = _ds(frames_to_latch=ftl), _ds(frames_to_latch=ftl)
+        fr.aug.hand_xy_input = "free"
+        for seed in range(5):
+            on.aug.seed = fr.aug.seed = seed
+            a, b = on[0], fr[0]
+            sa, sb = a["observation.state"].reshape(-1), b["observation.state"].reshape(-1)
+            if hidden:
+                assert torch.all(sb[0:2] == 0) and torch.all(sa[0:2] != 0)
+            else:
+                torch.testing.assert_close(sb, sa)
+            torch.testing.assert_close(sb[2:], sa[2:])
+            torch.testing.assert_close(b["action"], a["action"])
+    x = torch.ones(3, 2, STATE_DIM)
+    y = hand_to_model(x, "free", torch.tensor([True, False, True]))  # one flag per batch row
+    assert torch.all(y[[0, 2], :, 0:2] == 0) and torch.all(y[1] == 1) and torch.all(y[..., 2:] == 1)
+    assert torch.all(hand_to_model(x, "free", False) == x)
+    with pytest.raises(ValueError):
+        hand_to_model(x, "free")  # flag missing

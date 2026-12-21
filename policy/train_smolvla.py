@@ -279,6 +279,7 @@ def train(args: argparse.Namespace) -> Path:
         cond_frame=args.cond_frame,
         action_frame=args.action_frame,
         ee_noise_std=args.ee_noise_std,
+        hand_xy_input=args.hand_xy_input,
         label_shift=claim,
         chunk_size=int(args.chunk_size),
         dt=1.0 / fps,
@@ -364,6 +365,7 @@ def train(args: argparse.Namespace) -> Path:
         "cond_frame": args.cond_frame,
         "action_frame": args.action_frame,
         "ee_noise_std": args.ee_noise_std,
+        "hand_xy_input": args.hand_xy_input,
         "pos_noise_std": args.pos_noise_std,
         "vel_noise_std": args.vel_noise_std,
         "delta": args.delta_min,
@@ -642,6 +644,14 @@ def main() -> None:
         type=float,
         default=None,
         help="train-only noise (m) on the hand XYZ the model reads (default: yaml)",
+    )
+    p.add_argument(
+        "--hand-xy-input",
+        choices=["all", "none", "grasped", "free"],
+        default="free",  # chosen 2026-12-21 (DESIGN_V3 §4.1.4, Isaac Task 0); needs label_shift (claim) data
+        help="hand X, Y the model reads: none = zeroed, grasped = zeroed while the gripper is open, "
+        "free = zeroed while the object is free (before the latch): no 'repeat my last command' "
+        "shortcut before the grasp (policy.transforms.hand_to_model). Saved in foresight_policy.json.",
     )
     p.add_argument(
         "--chunk-size",

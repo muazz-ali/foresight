@@ -109,6 +109,22 @@ One rule set shared by `policy/convert_h5.py`, `policy/transforms.py` and
 4. **State** = `[8 proprio | 5 cond | Δ_est]` (14). Δ is drawn per sample as `s` whole
    ticks, `s ∈ {0..6}` (0–200 ms, seen cells only), and the same `s` builds the cond,
    the roll-forward proprio and the labels (§4 above).
+   **Hand XY input (2026-12-21).** The rolled proprio is the expert's previous command, so
+   hand − p̂ predicts `d_0` (corr 1.00 for s ≥ 1). `action_v1` learned to repeat its hand
+   (gain 0.47 on the finger axis); in closed loop at v = 0 that locked `d_k` at ≈ +15 mm
+   (`tools/diag/close_bias.py`, `tools/diag/hand_copy_probe.py`). `--hand-xy-input`
+   (`hand_xy_input` in `foresight_policy.json`, applied in train and eval by
+   `policy.transforms.hand_to_model`): `all` (old), `none` (hand X, Y = 0 always: gain 0, but
+   carry / place +10 mm offline, the hand is the held object there), `grasped` (X, Y = 0 while
+   the gripper slot says open: also hides the hand after release, place stays +10 mm), `free`
+   (X, Y = 0 while the object is free: train `frames_to_latch > 0`, runtime `HoldLatch` not
+   latched at the plan's capture). Hand Z, quat and gripper always stay.
+   **Chosen: `free` (training default).** Isaac Task 0, 20k steps, same 108 seeds per arm
+   (`data/eval/pad_timing_v5_free_20k`, `_v3_hand_20k`): v = 0 closing-axis offset +10 → +3.7 mm
+   for both; `handoff` success 69 → 90 (`free`) vs 78 (`all`) of 108, paired 16 vs 4 (sign test
+   p = 0.012); `hsv_cv` 53 → 62 vs 71, 9 vs 18 (p = 0.12). The offline static p90 (17 vs 9 mm)
+   did not predict closed loop. Residual +3.7 mm = arm tracking ≈ 2.7 (same in `action_v1`) +
+   `d_k` ≈ 1, inside the 10 mm tolerance.
 5. **Cond** (`cond_for_sample`). `j < L`: `p̂ = p_j + v_j·Δ` (XY), `p̂z` = object centre
    `p_j,z`, `v̂ = v_j,xy`. `L ≤ j < H`: `p̂ = hold_anchor`, `v̂ = latch_velocity` (the
    expert's close command still moves with the object, so the model must see v).

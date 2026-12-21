@@ -227,3 +227,35 @@ def test_forecast_checkpoint_re_anchor_off_uses_plan_time_anchors(monkeypatch):
     np.testing.assert_allclose(episode["action_pos"][:, 0], 0.45 + 0.1 * 0.04 * i, atol=1e-9)
     np.testing.assert_allclose(episode["action_pos"][:, 2], 0.06)
     assert "anchor" not in episode  # no per-frame re-anchor log
+
+
+def test_hand_xy_input_off_reaches_only_the_model(monkeypatch):
+    """Checkpoint trained --no-hand-xy-input: every state the net reads has hand X, Y = 0, hand Z and the
+    rest as before; the targets the arm gets (anchor + d_k) are unchanged."""
+    monkeypatch.setattr(_ClosePolicy, "foresight_frames",
+                        {"cond_frame": "abs", "action_frame": "forecast", "hand_xy_input": False})
+    _, off, ep_off, _ = _run_filter(monkeypatch, [0.45, 0.20, 0.05], grip=1.0)
+    monkeypatch.setattr(_ClosePolicy, "foresight_frames", {"cond_frame": "abs", "action_frame": "forecast"})
+    _, on, ep_on, _ = _run_filter(monkeypatch, [0.45, 0.20, 0.05], grip=1.0)
+    assert len(off.states) == len(on.states) > 1
+    for a, b in zip(on.states, off.states):
+        assert torch.all(b[0, 0:2] == 0) and torch.any(a[0, 0:2] != 0)
+        torch.testing.assert_close(b[0, 2:], a[0, 2:])
+    np.testing.assert_allclose(ep_off["action_pos"], ep_on["action_pos"])
+
+
+def test_hand_xy_input_free_hides_hand_only_before_the_latch(monkeypatch):
+    """Checkpoint trained --hand-xy-input free: the net reads hand X, Y = 0 at plans whose capture is
+    before the HoldLatch L, the real hand after it; the arm's targets do not change."""
+    monkeypatch.setattr(_ClosePolicy, "foresight_frames",
+                        {"cond_frame": "abs", "action_frame": "forecast", "hand_xy_input": "free"})
+    _, fr, ep_fr, _ = _run_filter(monkeypatch, [0.45, 0.0, 0.40])
+    monkeypatch.setattr(_ClosePolicy, "foresight_frames", {"cond_frame": "abs", "action_frame": "forecast"})
+    _, on, ep_on, _ = _run_filter(monkeypatch, [0.45, 0.0, 0.40])
+    assert ep_fr["hold_latched"].tolist() == [0.0] + [1.0] * 9  # replans at frames 0, 2, 4, 6, 8
+    a, b = [s_[0] for s_ in on.states], [s_[0] for s_ in fr.states]
+    assert torch.all(b[0][0:2] == 0) and torch.any(a[0][0:2] != 0)  # frame 0: free
+    for x, y in zip(a[1:], b[1:]):  # latched: untouched
+        torch.testing.assert_close(y, x)
+    torch.testing.assert_close(b[0][2:], a[0][2:])
+    np.testing.assert_allclose(ep_fr["action_pos"], ep_on["action_pos"])

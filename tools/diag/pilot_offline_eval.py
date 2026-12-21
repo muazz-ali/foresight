@@ -39,7 +39,7 @@ sys.path.insert(0, str(ROOT))
 
 from policy.features import default_language  # noqa: E402
 from policy.train_smolvla import _collate, _to_device, split_from_file  # noqa: E402
-from policy.transforms import AugConfig, PolicyDataset, load_frames  # noqa: E402
+from policy.transforms import AugConfig, PolicyDataset, hand_to_model, load_frames  # noqa: E402
 
 PHASES = ("approach", "close", "carry", "place")
 
@@ -70,7 +70,11 @@ class EvalItems(Dataset):
         f, s = self.rows[i]
         raw = self.base[f]
         aug = self.aug if s is None else dataclasses.replace(self.aug, delta_min=s * self.aug.dt, delta_max=s * self.aug.dt)
-        item = PolicyDataset(_Fixed(raw), aug=aug, apply_aug=False)[f]
+        # Real hand kept for the copy_last baseline; the model reads hand_to_model(state).
+        item = PolicyDataset(_Fixed(raw), aug=dataclasses.replace(aug, hand_xy_input=True), apply_aug=False)[f]
+        hand = item["observation.state"].reshape(-1)[0:3].clone()
+        free = float(np.asarray(raw["observation.frames_to_latch"]).reshape(-1)[-1]) > 0  # before L
+        item["observation.state"] = hand_to_model(item["observation.state"], self.aug.hand_xy_input, free)
         shift = int(round(float(item["observation.state"].reshape(-1)[13]) / aug.dt))
         n = int(aug.chunk_size)
         keep = {k: v for k, v in item.items() if k.startswith("observation.") or k in ("action", "actions_id_pad", "task")}
@@ -78,6 +82,8 @@ class EvalItems(Dataset):
         keep["ep"] = torch.as_tensor(int(raw["episode_index"]))
         keep["t"] = torch.as_tensor(int(raw["frame_index"]))
         keep["s"] = torch.as_tensor(shift)
+        keep["hand"] = hand
+        keep["free"] = torch.as_tensor(free)
         return keep
 
 
@@ -139,7 +145,7 @@ def run(policy, loader, variants_fn, device, seed: int, want_loss: bool) -> dict
         beta = torch.distributions.Beta(torch.tensor(1.5), torch.tensor(1.0))
         torch.manual_seed(seed * 100_003 + bi)
         time = (beta.sample((B,)) * 0.999 + 0.001).to(device)  # = VLAFlowMatching.sample_time
-        for k in ("action", "actions_id_pad", "act_abs", "ep", "t", "s", "observation.state"):
+        for k in ("action", "actions_id_pad", "act_abs", "ep", "t", "s", "hand", "observation.state"):
             rec.setdefault(k, []).append(b[k].detach().cpu().numpy())
         for name, vb in variants_fn(b).items():
             with torch.inference_mode():
@@ -147,7 +153,7 @@ def run(policy, loader, variants_fn, device, seed: int, want_loss: bool) -> dict
                     loss, _ = policy.forward(dict(vb), noise=noise_l, time=time)
                     loss_sum[name] = loss_sum.get(name, 0.0) + float(loss)
                 pred = policy.predict_action_chunk(
-                    {k: v for k, v in vb.items() if k not in ("action", "actions_id_pad", "act_abs")},
+                    {k: v for k, v in vb.items() if k not in ("action", "actions_id_pad", "act_abs", "hand", "free")},
                     noise=noise_s.clone(),  # LeRobot 0.3.3 sample_actions denoises the noise tensor in place
                 )
             rec.setdefault("pred:" + name, []).append(pred.float().cpu().numpy())
@@ -175,7 +181,7 @@ def slot_errors(R: dict, name: str, slots: int) -> dict[str, np.ndarray]:
         return {"xy": 1e3 * e_xy[ok], "xyz": np.array([])}
     if name == "copy_last":
         anchors = R["act_abs"][:, :slots, 0:3] - lab[..., 0:3]
-        pred = R["observation.state"][:, None, 0:3] - anchors  # u = proprio, in the d frame
+        pred = R["hand"][:, None, 0:3] - anchors  # u = proprio, in the d frame
     else:
         pred = R["pred:" + name][:, :slots, 0:3]
     d = pred - lab[..., 0:3]
@@ -245,7 +251,7 @@ def main() -> None:
         seed=a.seed, pos_noise_std=0.0, vel_noise_std=0.0, ee_noise_std=0.0, chunk_size=chunk, dt=1.0 / fps,
         cond_frame=fr["cond_frame"], action_frame=fr["action_frame"],
         delta_min=float(fr.get("delta_min", 0.0)), delta_max=float(fr.get("delta_max", 0.2)),
-        label_shift=bool(fr.get("label_shift", True)),
+        label_shift=bool(fr.get("label_shift", True)), hand_xy_input=fr.get("hand_xy_input", True),
     )
     n_load = chunk + aug.extra_action_steps()
     base = LeRobotDataset(
@@ -302,7 +308,7 @@ def main() -> None:
     preds = {
         "model": R["pred:base"][:, :slots],
         "copy_last": np.concatenate(
-            [np.broadcast_to(R["observation.state"][:, None, 0:3], anchors.shape) - anchors,
+            [np.broadcast_to(R["hand"][:, None, 0:3], anchors.shape) - anchors,
              np.broadcast_to(R["observation.state"][:, None, 3:8], lab[..., 3:8].shape)], -1),
         "zero_xy": np.concatenate([np.zeros_like(lab[..., 0:2]), lab[..., 2:]], -1),  # XY only is scored
     }
