@@ -2,7 +2,10 @@
 
 import json
 import random
+import sys
+import types
 
+import cv2
 import h5py
 import numpy as np
 import pytest
@@ -10,8 +13,10 @@ import pytest
 from interfaces.config import load_yaml
 from perception.camera import PinholeCamera
 from policy.features import object_key
+from policy.pointing_aug import apply_geometric_aug, apply_photometric_aug, apply_safe_cutout, augment_pointing_sample
 from policy.train_pointing import (PRE_GRASP_MARGIN, episode_samples, evaluate, inside_box, load_split,
                                    pre_grasp_frames, split_houses, tracker_seed)
+from policy.train_pointing import build_cache
 
 CAM = PinholeCamera.from_cfg(load_yaml("sim/mode2_cfg.yaml"))
 SIZES = {"red.usd": [0.047] * 3, "kiwi.usd": [0.05, 0.06, 0.07], "blue.usd": [0.047] * 3, "egg.usd": [0.04] * 3}
@@ -134,3 +139,79 @@ def test_tracker_seed_outcomes(tmp_path):
     off = np.array([[240.0, 200, 10, 10]])
     assert tracker_seed(off, rows, [0])["hit_pct"] == 0.0
     assert tracker_seed(off, rows, [0], snap=True)["hit_pct"] == 100.0
+
+
+# ---------------------------------------------------------------- augmentation (policy/pointing_aug.py)
+def _bright_rect(rng):
+    """Black 360×480 frame, white rectangle away from the borders (reflected border never copies it)
+    → (img, box [u, v, hw, hh] in the pixel-centre convention: pixels u0…u1 ↔ u=(u0+u1)/2, hw=(u1−u0+1)/2)."""
+    u0, v0 = int(rng.integers(120, 300)), int(rng.integers(95, 200))
+    u1, v1 = u0 + int(rng.integers(20, 50)) - 1, v0 + int(rng.integers(20, 50)) - 1
+    img = np.zeros((360, 480, 3), np.uint8)
+    img[v0:v1 + 1, u0:u1 + 1] = 255
+    return img, np.array([(u0 + u1) / 2, (v0 + v1) / 2, (u1 - u0 + 1) / 2, (v1 - v0 + 1) / 2], np.float32)
+
+
+def test_geometric_aug_moves_box_with_pixels():
+    yy, xx = np.mgrid[:360, :480]
+    for seed in range(20):
+        img, box = _bright_rect(np.random.default_rng(1000 + seed))
+        out, b = apply_geometric_aug(img, box, np.random.default_rng(seed))
+        assert out.shape == img.shape and out.dtype == np.uint8 and b.dtype == np.float32
+        w = out[..., 0].astype(np.float64)
+        np.testing.assert_allclose([(w * xx).sum() / w.sum(), (w * yy).sum() / w.sum()], b[:2], atol=1.5)
+        bright = out[..., 0] > 127
+        np.testing.assert_allclose([bright.any(0).sum() / 2, bright.any(1).sum() / 2], b[2:], atol=2.0)
+    # pure flip: cv2.flip(img, 1) pixel mapping, u → (W − 1) − u
+    img, box = _bright_rect(np.random.default_rng(0))
+    out, b = apply_geometric_aug(img, box, np.random.default_rng(0), hflip_p=1.0, scale_range=(1.0, 1.0),
+                                 shift_frac=0.0)
+    np.testing.assert_allclose(b, [479 - box[0], *box[1:]], atol=1e-4)
+    assert np.abs(out.astype(int) - cv2.flip(img, 1)).max() <= 1
+
+
+def test_safe_cutout_never_touches_object():
+    img = np.random.default_rng(0).integers(0, 256, (360, 480, 3), dtype=np.uint8)
+    yy, xx = np.mgrid[:360, :480]
+    changed = 0
+    for seed in range(30):
+        r = np.random.default_rng(500 + seed)
+        box = np.array([r.uniform(60, 420), r.uniform(50, 310), r.uniform(8, 40), r.uniform(8, 40)], np.float32)
+        obj = (np.abs(xx - box[0]) <= box[2]) & (np.abs(yy - box[1]) <= box[3])
+        out = apply_safe_cutout(img, box, np.random.default_rng(seed), p=1.0)
+        assert out.shape == img.shape and out.dtype == np.uint8
+        assert np.array_equal(out[obj], img[obj])
+        changed += not np.array_equal(out, img)
+    assert changed > 0  # real patches were drawn
+
+
+def test_photometric_aug_and_sample_shapes():
+    rng = np.random.default_rng(0)
+    img = rng.integers(0, 256, (360, 480, 3), dtype=np.uint8)
+    out = apply_photometric_aug(img, rng)
+    assert out.shape == (360, 480, 3) and out.dtype == np.uint8
+    for seed in range(5):
+        s, w, box = augment_pointing_sample(img, img.copy(), np.array([200, 150, 12, 15], np.float32),
+                                            np.random.default_rng(seed))
+        assert s.shape == w.shape == (360, 480, 3) and s.dtype == w.dtype == np.uint8
+        assert box.shape == (4,) and box.dtype == np.float32 and np.isfinite(box).all()
+        assert 0 <= box[0] < 480 and 0 <= box[1] < 360
+
+
+def test_build_cache_keeps_all_speeds(monkeypatch, tmp_path):
+    """build_cache must not let list_success_episodes drop fast (unseen-speed) demos."""
+    calls = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_list(d, **kw):
+        calls.append((d, kw))
+        raise _Stop  # stop before any USD / VLM work
+
+    fake = types.ModuleType("policy.convert_h5")
+    fake.list_success_episodes, fake.episode_language = fake_list, lambda meta: ""
+    monkeypatch.setitem(sys.modules, "policy.convert_h5", fake)
+    with pytest.raises(_Stop):
+        build_cache([tmp_path], 6, "unused", "cpu", 0)
+    assert calls == [(tmp_path, {"max_speed": None})]

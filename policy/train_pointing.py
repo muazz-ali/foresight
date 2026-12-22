@@ -18,7 +18,11 @@ Usage (training env)::
         --data data/mode2_smoke_20261219 --out runs/pointing/seen_v1 --frames 12 \\
         --split-file runs/pilot/house_split.json   # fit train, select on val, report test houses
 
+``--aug-copies N`` adds N augmented copies (policy/pointing_aug.py) of every train sample;
+val / test stay clean. ``--cache <tokens.pt>`` reuses an existing clean cache.
+
 Writes ``<out>/tokens.pt`` (fp16 cache, reused on rerun with the same settings),
+``<out>/tokens_aug.pt`` (augmented train cache, with ``--aug-copies``),
 ``<out>/pointing_head.pt`` (``PointingHead.load``) and ``<out>/report.json``.
 """
 
@@ -47,6 +51,21 @@ REPO = Path(__file__).resolve().parents[1]
 N_CELL = 64  # static-cam tokens (8×8) at the front of the prefix; only these + language are cached
 PRE_GRASP_MARGIN = 10  # frames before the first ``holding`` frame: target still free on the table
 ISAAC_PY = "/home/gpuadmin/anaconda3/envs/dynamicVLA_isaac/bin/python"  # has pxr; training env does not
+GPU_CACHE_MAX_BYTES = 1_500_000_000  # train_head: bigger token caches stay on CPU (shared GPU), batches gathered
+
+
+def resolve_h5(h5: str | Path, data_dirs: list[Path] | None = None) -> Path:
+    """H5 path as stored in a cache row: absolute, relative to REPO, or under --data's tree (worktree-safe)."""
+    p = Path(h5)
+    if p.is_absolute() or (REPO / p).exists():
+        return p if p.is_absolute() else REPO / p
+    for d in data_dirs or ():
+        d_res = Path(d).resolve()
+        for base in (d_res, d_res.parent, d_res.parent.parent):
+            cand = base / p
+            if cand.exists():
+                return cand
+    return REPO / p
 
 
 # ---------------------------------------------------------------- labels / samples
@@ -202,7 +221,9 @@ def build_cache(data_dirs: list[Path], n_frames: int, base: str, device: str, se
     from policy.convert_h5 import episode_language, list_success_episodes
 
     cam = PinholeCamera.from_cfg(load_yaml(REPO / "sim" / "mode2_cfg.yaml"))
-    pairs = [p for d in data_dirs for p in list_success_episodes(Path(d))]
+    # max_speed=None: keep every speed here (its default 0.2 dropped the 0.30 m/s demos, leaving
+    # test_unseen_speed empty); main() splits seen / unseen speed with --max-speed.
+    pairs = [p for d in data_dirs for p in list_success_episodes(Path(d), max_speed=None)]
     metas = [json.loads(js.read_text()) for _, js in pairs]
     sizes = usd_sizes([c["usd"] for m in metas for c in m["cubes"] if c["on_table"]])
     policy = build_policy(base, device)
@@ -248,6 +269,49 @@ def build_cache(data_dirs: list[Path], n_frames: int, base: str, device: str, se
             "label_check_max_px": label_check_px, "encode_s": time.time() - t0}
 
 
+def build_aug_cache(rows: list[dict], tr_idx, aug_copies: int, base: str, device: str, seed: int,
+                    batch: int = 48, data_dirs: list[Path] | None = None) -> dict:
+    """``aug_copies`` augmented encodes of each train row (pointing_aug.augment_pointing_sample).
+
+    Each H5 is opened once; copy c of row i uses rng seed + 100003·c + i, so the cache is
+    reproducible and independent of batching. → {"T", "K", "Y", "n_samples", "encode_s"}.
+    """
+    from policy.pointing_aug import augment_pointing_sample
+
+    policy = build_policy(base, device)
+    by_h5 = defaultdict(list)
+    for i in tr_idx:
+        by_h5[rows[i]["h5"]].append(int(i))
+    toks, keeps, labels, pending = [], [], [], []
+
+    def flush():
+        if pending:
+            t, k = encode(policy, torch.stack([p[0] for p in pending]), torch.stack([p[1] for p in pending]),
+                          [p[2] for p in pending])
+            toks.append(t); keeps.append(k); labels.extend(p[3] for p in pending); pending.clear()
+
+    t0 = time.time()
+    for n, (h5p, ii) in enumerate(by_h5.items()):
+        frames = sorted({rows[i]["frame"] for i in ii})
+        with h5py.File(resolve_h5(h5p, data_dirs), "r") as h:
+            st = {f: h["static_cam_rgb"][f] for f in frames}
+            wr = {f: h["wrist_cam_rgb"][f] for f in frames}
+        for i in ii:
+            r = rows[i]
+            for c in range(aug_copies):
+                s, w, box = augment_pointing_sample(st[r["frame"]], wr[r["frame"]], r["label"],
+                                                    np.random.default_rng(seed + 100003 * c + i))
+                pending.append((torch.from_numpy(s), torch.from_numpy(w), r["task"], torch.from_numpy(box)))
+                if len(pending) >= batch:
+                    flush()
+        if n % 100 == 0:
+            logger.info("aug encode h5 %d/%d samples %d (%.0fs)", n, len(by_h5), len(labels), time.time() - t0)
+    flush()
+    T, K = _pad_cat(toks, keeps)
+    Y = torch.stack(labels)
+    return {"T": T, "K": K, "Y": Y, "n_samples": len(Y), "encode_s": time.time() - t0}
+
+
 # ---------------------------------------------------------------- head train / eval
 def load_split(path: Path) -> dict[str, str]:
     """house_usd → "train" | "val" | "test" from a shared split file (runs/pilot/house_split.json)."""
@@ -277,13 +341,16 @@ def train_head(T, K, Y, *, steps: int, bs: int, lr: float, seed: int, device: st
     head = PointingHead(vlm_dim=T.shape[-1], d=d).to(device)
     opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.1)
-    # shortcut: whole cache on the GPU (~160 kB/sample fp16), 24 GB card holds ~100k; stream batches from CPU beyond that.
-    T, K, Y = T.to(device), K.to(device), Y.to(device)
+    # Small cache (~160 kB/sample fp16): whole thing on the GPU. Big (augmented) cache: keep it on
+    # CPU and move one gathered batch per step, so it never OOMs a shared card.
+    if T.nbytes <= GPU_CACHE_MAX_BYTES:
+        T, K, Y = T.to(device), K.to(device), Y.to(device)
     hist, best, best_state = [], -1.0, None
     for s in range(steps):
-        idx = torch.randint(0, T.shape[0], (bs,), device=device)
-        x = torch.nn.functional.dropout(T[idx].float(), drop) if drop > 0 else T[idx]
-        loss, m = pointing_loss(head(x, K[idx], N_CELL), Y[idx])
+        idx = torch.randint(0, T.shape[0], (bs,), device=T.device)
+        tb, kb, yb = T[idx].to(device), K[idx].to(device), Y[idx].to(device)
+        x = torch.nn.functional.dropout(tb.float(), drop) if drop > 0 else tb
+        loss, m = pointing_loss(head(x, kb, N_CELL), yb)
         opt.zero_grad(); loss.backward(); opt.step(); sched.step()
         if val is not None and ((s + 1) % eval_every == 0 or s + 1 == steps):
             head.eval()
@@ -321,7 +388,7 @@ def per_category(P: np.ndarray, rows: list[dict], idx) -> dict:
     return {c: evaluate(P, rows, [i for i in idx if rows[i]["category"] == c]) for c in cats}
 
 
-def tracker_seed(P: np.ndarray, rows: list[dict], idx, snap: bool = False) -> dict:
+def tracker_seed(P: np.ndarray, rows: list[dict], idx, snap: bool = False, data_dirs: list[Path] | None = None) -> dict:
     """Seed perception's BlobTracker on the real static frame at the predicted box, as
     StaticCamEstimator does (start, then step on the same frame with the seed as guess).
     Hit = the tracker pixel is inside the named object's true box and in no other object's box;
@@ -337,7 +404,7 @@ def tracker_seed(P: np.ndarray, rows: list[dict], idx, snap: bool = False) -> di
         by_h5[rows[i]["h5"]].append(i)
     res = []  # (category, outcome)
     for h5p, ii in by_h5.items():
-        with h5py.File(REPO / h5p if not Path(h5p).is_absolute() else h5p, "r") as h:
+        with h5py.File(resolve_h5(h5p, data_dirs), "r") as h:
             frames = {f: h["static_cam_rgb"][f] for f in sorted({rows[i]["frame"] for i in ii})}
         for i in ii:
             r = rows[i]
@@ -386,21 +453,39 @@ def main(argv=None) -> dict:
     p.add_argument("--drop", type=float, default=0.1, help="dropout on input tokens")
     p.add_argument("--d", type=int, default=128, help="head width")
     p.add_argument("--eval-every", type=int, default=250, help="val check for best-step selection")
+    p.add_argument("--cache", type=Path, default=None,
+                   help="existing clean tokens.pt to reuse (frames/base/seed must match) instead of <out>/tokens.pt")
+    p.add_argument("--aug-copies", type=int, default=0,
+                   help="augmented copies per train sample (seen-speed train houses only; val/test stay clean)")
     p.add_argument("--device", default="cuda")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     a.out.mkdir(parents=True, exist_ok=True)
 
     key = {"data": [str(d.resolve()) for d in a.data], "frames": a.frames, "base": a.base, "seed": a.seed}
-    cache_p = a.out / "tokens.pt"
-    cache = torch.load(cache_p, weights_only=False) if cache_p.exists() else None
-    if cache is None or cache["key"] != key:
-        cache = build_cache(a.data, a.frames, a.base, a.device, a.seed)
-        cache["key"] = key
-        cache["vlm"] = base_identity(a.base)
-        torch.save(cache, cache_p)
+    if a.cache is not None:
+        cache_p = a.cache.expanduser().resolve()
+        cache = torch.load(cache_p, weights_only=False)
+        ck = cache.get("key", {})
+        bad = [f"{k}={ck.get(k)!r} (want {key[k]!r})" for k in ("frames", "base", "seed") if ck.get(k) != key[k]]
+        if bad:
+            raise ValueError(f"--cache {cache_p} does not match: {', '.join(bad)}")
+        if ck.get("data") != key["data"]:
+            logger.warning("--cache %s was built from %s, not --data %s", cache_p, ck.get("data"), key["data"])
+    else:
+        cache_p = a.out / "tokens.pt"
+        cache = torch.load(cache_p, weights_only=False) if cache_p.exists() else None
+        if cache is None or cache["key"] != key:
+            cache = build_cache(a.data, a.frames, a.base, a.device, a.seed)
+            cache["key"] = key
+            cache["vlm"] = base_identity(a.base)
+            torch.save(cache, cache_p)
     T, K, rows = cache["T"], cache["K"], cache["rows"]
     Y = torch.from_numpy(np.stack([r["label"] for r in rows]))
+    if not any(r["speed"] > a.max_speed + 1e-9 for r in rows):
+        logger.warning("%s has no episode faster than --max-speed %.2f, test_unseen_speed is empty "
+                       "(cache built before the max_speed=None fix? delete it to rebuild)", cache_p, a.max_speed)
+    split_sha = file_sha256(a.split_file) if a.split_file else None
 
     if a.split_file:
         split = load_split(a.split_file)
@@ -418,8 +503,25 @@ def main(argv=None) -> dict:
             "test": (sp == "test") & seen, "test_unseen_speed": (sp == "test") & ~seen}
 
     tr_idx, va_idx = np.where(sets["train"])[0], np.where(sets["val"])[0]
+    T_train, K_train, Y_train = T[tr_idx], K[tr_idx], Y[tr_idx]
+    aug_encode_s = 0.0
+    if a.aug_copies > 0 and len(tr_idx):
+        aug_key = {"aug_copies": a.aug_copies, "max_speed": a.max_speed, "split_sha256": split_sha, "seed": a.seed,
+                   "frames": a.frames, "base": a.base, "data": cache["key"]["data"], "aug_version": "v1",
+                   # exact train rows (also covers --val-fraction when there is no split file)
+                   "train_idx_sha256": hashlib.sha256(tr_idx.astype(np.int64).tobytes()).hexdigest()}
+        aug_p = a.out / "tokens_aug.pt"
+        aug = torch.load(aug_p, weights_only=False) if aug_p.exists() else None
+        if aug is None or aug["key"] != aug_key:
+            aug = build_aug_cache(rows, tr_idx, a.aug_copies, a.base, a.device, a.seed, data_dirs=a.data)
+            aug["key"] = aug_key
+            torch.save(aug, aug_p)
+        aug_encode_s = aug["encode_s"]
+        T_train, K_train = _pad_cat([T_train, aug["T"]], [K_train, aug["K"]])  # prefix lengths may differ
+        Y_train = torch.cat([Y_train, aug["Y"]])
+        logger.info("train samples: %d clean + %d augmented", len(tr_idx), aug["n_samples"])
     t0 = time.time()
-    head, hist = train_head(T[tr_idx], K[tr_idx], Y[tr_idx], steps=a.steps, bs=a.bs, lr=a.lr, seed=a.seed,
+    head, hist = train_head(T_train, K_train, Y_train, steps=a.steps, bs=a.bs, lr=a.lr, seed=a.seed,
                             device=a.device, wd=a.wd, drop=a.drop, d=a.d, eval_every=a.eval_every,
                             val=(T[va_idx], K[va_idx], Y[va_idx]) if len(va_idx) else None)
     train_s = time.time() - t0
@@ -433,9 +535,10 @@ def main(argv=None) -> dict:
     report = {
         "vlm": cache["vlm"], "args": {k: str(v) for k, v in vars(a).items()},
         "split_file": str(a.split_file) if a.split_file else None,
-        "split_sha256": file_sha256(a.split_file) if a.split_file else None,
+        "split_sha256": split_sha,
         "episodes": cache["n_episodes"], "samples": len(rows), "skips": cache["skips"],
         "label_check_max_px": cache["label_check_max_px"], "encode_s": cache["encode_s"], "train_s": train_s,
+        "aug_copies": a.aug_copies, "aug_encode_s": aug_encode_s, "train_samples_total": int(T_train.shape[0]),
         "houses": {k: len({r["house"] for r, s in zip(rows, m) if s}) for k, m in sets.items()},
         "episodes_used": {k: len(v) for k, v in ep_sets.items()},
         "selection": {"best": max(hist, key=lambda h: h["val_inside_pct"]) if hist else None, "history": hist},
@@ -445,13 +548,13 @@ def main(argv=None) -> dict:
         f"{final}_half_box_err_px": [float(x) for x in np.abs(P[sets[final] & tgt, 2:]
                                                                - Y.numpy()[sets[final] & tgt, 2:]).mean(0)],
         "tracker_seed": {  # snapped = what the runtime should seed with (pointing.snap_to_blob)
-            f"{final}_target_snapped": tracker_seed(P, rows, np.where(sets[final] & tgt)[0], snap=True),
-            f"{final}_target_raw": tracker_seed(P, rows, np.where(sets[final] & tgt)[0]),
-            f"{final}_target_true_box": tracker_seed(Y.numpy(), rows, np.where(sets[final] & tgt)[0]),
-            "val_target_snapped": tracker_seed(P, rows, np.where(sets["val"] & tgt)[0], snap=True),
-            f"{final}_distractor_snapped": tracker_seed(P, rows, np.where(sets[final] & ~tgt)[0], snap=True),
+            f"{final}_target_snapped": tracker_seed(P, rows, np.where(sets[final] & tgt)[0], snap=True, data_dirs=a.data),
+            f"{final}_target_raw": tracker_seed(P, rows, np.where(sets[final] & tgt)[0], data_dirs=a.data),
+            f"{final}_target_true_box": tracker_seed(Y.numpy(), rows, np.where(sets[final] & tgt)[0], data_dirs=a.data),
+            "val_target_snapped": tracker_seed(P, rows, np.where(sets["val"] & tgt)[0], snap=True, data_dirs=a.data),
+            f"{final}_distractor_snapped": tracker_seed(P, rows, np.where(sets[final] & ~tgt)[0], snap=True, data_dirs=a.data),
             "test_unseen_speed_target_snapped": tracker_seed(P, rows, np.where(sets["test_unseen_speed"] & tgt)[0],
-                                                              snap=True),
+                                                              snap=True, data_dirs=a.data),
         },
     }
     head.save(a.out / "pointing_head.pt")
